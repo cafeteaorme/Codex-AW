@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.1] - 2026-12-14
+
+### 更新说明
+- **品牌与仓库正式更名为 `Codex AW（AnyWhere）`**：统一 Web 界面、PWA 名称、锁屏/欢迎页、Bark 通知标题与部署文档为 **Codex AW（AnyWhere）**（仓库地址 `cafeteaorme/Codex-AW`），保留原有配置路径确保无缝升级。
+- **离线缓存升级至 `codex-lan-v1.2.1`**。
+
 ## [1.2.0] - 2026-12-14
 
 ### 新增功能

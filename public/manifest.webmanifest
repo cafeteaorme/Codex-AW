@@ -1,7 +1,7 @@
 {
-  "name": "Codex Web",
-  "short_name": "Codex Web",
-  "description": "直连本机 OpenAI Codex App Server 实时编码工作台",
+  "name": "Codex AW",
+  "short_name": "Codex AW",
+  "description": "Codex AW（AnyWhere）— 随时随地直连本机 OpenAI Codex App Server 实时编码工作台",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

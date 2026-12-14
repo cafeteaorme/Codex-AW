@@ -1,6 +1,6 @@
-# Codex Web
+# Codex AW（AnyWhere）
 
-面向 **iPhone / iPad / 局域网与 Tailscale 浏览器** 的纯内网网页版 **OpenAI Codex** 工作台。  
+**Codex AW（AnyWhere）** 是面向 **iPhone / iPad / 局域网与 Tailscale 浏览器** 的随时随地直连 **OpenAI Codex** 工作台。  
 **零外部 npm 依赖**，纯 Node.js（`>= 22.5`）驱动，不经过第三方云端中转、手机端免代理，直连你本机运行的 `codex app-server` 环境（支持 **macOS** 与 **Linux**）。
 
 ---
@@ -10,9 +10,9 @@
 如果你正在使用 **Codex、Claude Code、Gemini CLI、Cursor** 等任意支持终端命令的 AI Agent，直接复制下面这段话发给它即可自动完成环境体检、安装配置、常驻守护与健康验收：
 
 ```text
-请拉取仓库 https://github.com/cafeteaorme/Codex-Web 并严格按照仓库根目录的 AGENT_DEPLOY.md 执行部署：
+请拉取仓库 https://github.com/cafeteaorme/Codex-AW 并严格按照仓库根目录的 AGENT_DEPLOY.md 执行部署：
 1. 先检查本机 Node.js (>=22.5.0) 与 codex CLI (`codex --version` 及 `codex app-server`) 环境；
-2. 克隆到 ~/Codex-Web（或你推荐的工作目录），以非交互模式运行 ./scripts/install.sh --yes 完成初始化与开机常驻（默认端口 8788）；
+2. 克隆到 ~/Codex-AW（或你推荐的工作目录），以非交互模式运行 ./scripts/install.sh --yes 完成初始化与开机常驻（默认端口 8788）；
 3. 运行 codex-lan doctor 并校验 http://127.0.0.1:8788/api/health 返回 ok:true；
 4. 最后把本机地址、局域网 Wi-Fi 地址、Tailscale 地址（如有）、初始访问口令（若是首次自动生成）以及 iPhone 添加 PWA 的步骤整理给我。
 ```
@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v1.2.0）
+## 核心特性（v1.2.1）
 
 ### 1. 原生 `codex app-server` 双模直连引擎
 - **共享 Daemon 优先 + 自动回退**：优先经由 `codex app-server proxy` 接入宿主机共享 `codex app-server daemon`（多端实时共享线程状态），若未启动或手动关闭则自动回退到独立托管 `codex app-server --listen stdio://`，并支持一键重连与连接态实时显示。
@@ -66,8 +66,8 @@
    ```
 2. **克隆仓库并运行安装向导**：
    ```bash
-   git clone https://github.com/cafeteaorme/Codex-Web.git ~/Codex-Web
-   cd ~/Codex-Web
+   git clone https://github.com/cafeteaorme/Codex-AW.git ~/Codex-AW
+   cd ~/Codex-AW
    ./scripts/install.sh
    ```
 3. 安装脚本会自动完成：
@@ -90,8 +90,8 @@
 1. **安装 Node.js >= 22.5**（推荐 [nvm](https://github.com/nvm-sh/nvm) 或 [NodeSource](https://github.com/nodesource/distributions)）与 Codex CLI。
 2. **克隆并执行安装脚本**：
    ```bash
-   git clone https://github.com/cafeteaorme/Codex-Web.git ~/Codex-Web
-   cd ~/Codex-Web
+   git clone https://github.com/cafeteaorme/Codex-AW.git ~/Codex-AW
+   cd ~/Codex-AW
    ./scripts/install.sh
    ```
    - 若系统启用了 `systemd --user`，脚本会自动生成 `~/.config/systemd/user/codex-lan.service` 并启动。
@@ -109,8 +109,8 @@
 适用于脚本自动化或 AI Agent 直接执行（不会卡在交互式口令提示）：
 
 ```bash
-git clone https://github.com/cafeteaorme/Codex-Web.git ~/Codex-Web
-cd ~/Codex-Web
+git clone https://github.com/cafeteaorme/Codex-AW.git ~/Codex-AW
+cd ~/Codex-AW
 CODEX_LAN_INIT_PIN="请替换为你的口令" ./scripts/install.sh --yes
 ~/bin/codex-lan doctor
 ```
@@ -181,7 +181,7 @@ codex-lan uninstall-daemon  # 卸载开机自启守护进程
    - 检查 macOS「系统设置 → 网络 → 防火墙」或 Linux `ufw` 是否放行了 `8788` 端口 / `node` 入站连接；部分路由器开启了「AP 隔离」会阻断局域网设备互访。外出或跨网段强烈建议双端安装 [Tailscale](https://tailscale.com/download)。
 4. **如何升级到最新版本？**
    ```bash
-   cd ~/Codex-Web
+   cd ~/Codex-AW
    git pull --ff-only
    codex-lan restart
    ```

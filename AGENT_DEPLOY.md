@@ -1,13 +1,13 @@
 # AGENT_DEPLOY.md — AI Agent 自动化部署执行规程
 
 > 本文件专为 **AI Coding Agent**（Codex、Claude Code、Gemini CLI、Cursor 等）编写。  
-> 当用户要求你部署 **Codex Web** 时，请严格按下列 Phase 0 → Phase 4 顺序执行并做确定性验证，不要跳过验收步骤。
+> 当用户要求你部署 **Codex AW（AnyWhere）** 时，请严格按下列 Phase 0 → Phase 4 顺序执行并做确定性验证，不要跳过验收步骤。
 
 ---
 
 ## 目标与不变量
 
-- **目标**：在当前宿主机（macOS 或 Linux）上拉取、初始化、启动并验收 `Codex-Web` 本地内网工作台服务。
+- **目标**：在当前宿主机（macOS 或 Linux）上拉取、初始化、启动并验收 `Codex-AW`（Codex AnyWhere）工作台服务。
 - **零 npm 依赖**：绝对**不需要**运行 `npm install`（本项目无任何外部 npm 依赖）。
 - **硬性安全红线**：
   1. 绝不向任何 Git 仓库提交 `~/.config/codex-lan/` 下的文件或用户访问口令。
@@ -23,7 +23,7 @@
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| 安装目录 (`INSTALL_DIR`) | `$HOME/Codex-Web` | 仓库克隆路径 |
+| 安装目录 (`INSTALL_DIR`) | `$HOME/Codex-AW` | 仓库克隆路径 |
 | 监听端口 (`PORT`) | `8788` | 若 `8788` 已被其他非本服务进程占用，可改用 `8789` 并告知用户 |
 | 初始口令 (`INIT_PIN`) | 留空（自动生成 6 位随机口令） | 若用户提供了口令，通过 `CODEX_LAN_INIT_PIN` 传入 |
 
@@ -56,18 +56,18 @@ curl -fsS --max-time 2 http://127.0.0.1:8788/api/health 2>/dev/null || echo "POR
 2. **若 `codex` CLI 缺失或未登录**：
    - 提醒用户安装并登录 OpenAI Codex CLI（`https://developers.openai.com/codex`），确认 `codex --version` 与 `codex app-server --help` 可用。
 3. **若端口 `8788` 已被非本服务进程占用**：
-   - 检查 `lsof -i :8788 -sTCP:LISTEN`（或 `ss -tlnp | grep 8788`）。若是旧版 Codex Web/LAN 服务，正常升级重启即可；若是其他无关程序，改用 `--port 8789`（或用户指定端口）。
+   - 检查 `lsof -i :8788 -sTCP:LISTEN`（或 `ss -tlnp | grep 8788`）。若是旧版 Codex AW / Web / LAN 服务，正常升级重启即可；若是其他无关程序，改用 `--port 8789`（或用户指定端口）。
 
 ---
 
 ## Phase 1：克隆或更新仓库
 
 ```bash
-INSTALL_DIR="${INSTALL_DIR:-$HOME/Codex-Web}"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/Codex-AW}"
 if [ -d "$INSTALL_DIR/.git" ]; then
   git -C "$INSTALL_DIR" pull --ff-only
 else
-  git clone https://github.com/cafeteaorme/Codex-Web.git "$INSTALL_DIR"
+  git clone https://github.com/cafeteaorme/Codex-AW.git "$INSTALL_DIR"
 fi
 ```
 
@@ -155,7 +155,7 @@ tail -n 60 "$HOME/.config/codex-lan/logs/stderr.log" "$HOME/.config/codex-lan/lo
 
 - **升级到最新版**：
   ```bash
-  git -C "$HOME/Codex-Web" pull --ff-only && "$HOME/bin/codex-lan" restart && "$HOME/bin/codex-lan" doctor
+  git -C "$HOME/Codex-AW" pull --ff-only && "$HOME/bin/codex-lan" restart && "$HOME/bin/codex-lan" doctor
   ```
 - **修改口令（非交互）**：
   ```bash

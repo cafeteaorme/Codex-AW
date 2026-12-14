@@ -1,4 +1,4 @@
-/* Codex Web — Emerald Obsidian Theme UI */
+/* Codex AW — Emerald Obsidian Theme UI */
 
 @font-face {
   font-family: "Inter";
@@ -4230,7 +4230,7 @@ body.composer-extras-open .scroll-bottom-btn {
   }
 }
 
-/* SpireUpdateGuard — Codex Web 5-Palette + Dual-Style Skin */
+/* SpireUpdateGuard — Codex AW 5-Palette + Dual-Style Skin */
 .sug-host.sug-theme-lan {
   --sug-z: 9996;
   --sug-top-offset: 60px;
@@ -5866,7 +5866,7 @@ mark.chat-search-hit.is-current {
 
 
 /* ==========================================================================
-   Codex LAN v1.0.0 — Codex-Native UI Components & 6-Viewport Refinements
+   Codex AW v1.0.0 — Codex-Native UI Components & 6-Viewport Refinements
    ========================================================================== */
 
 /* Connection Mode Pill */
@@ -6877,7 +6877,7 @@ body.composer-extras-open .scroll-bottom-btn {
 }
 
 /* ==========================================================================
-   Codex LAN v1.1.0 — Process Step Groups, Sub-Threads, Brand Update & Peer UI
+   Codex AW v1.1.0 — Process Step Groups, Sub-Threads, Brand Update & Peer UI
    100% CSS Custom Property Tokens · Zero Hardcoded Component Colors
    ========================================================================== */
 
@@ -7243,7 +7243,7 @@ body.composer-extras-open .scroll-bottom-btn {
 }
 
 /* ==========================================================================
-   Codex LAN v1.2.0 — Parity, Sub-Thread Folding, Draft, Git Diff, @/$ & Polish
+   Codex AW v1.2.0 — Parity, Sub-Thread Folding, Draft, Git Diff, @/$ & Polish
    100% CSS Custom Property Tokens · Zero backdrop-filter · Fine-Pointer Hover
    ========================================================================== */
 

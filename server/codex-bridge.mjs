@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 
 const CLIENT_INFO = {
   name: 'codex-lan',
-  title: 'Codex LAN',
+  title: 'Codex AW',
   version: '1.2.0',
 };
 

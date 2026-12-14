@@ -15,7 +15,7 @@ resolve_script_dir() {
 
 SCRIPT_DIR="$(resolve_script_dir)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PLIST_LABEL="local.codex-web"
+PLIST_LABEL="local.codex-aw"
 PLIST_PATH="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
 SYSTEMD_UNIT_NAME="codex-lan.service"
 SYSTEMD_UNIT_PATH="$HOME/.config/systemd/user/${SYSTEMD_UNIT_NAME}"
@@ -102,7 +102,7 @@ write_systemd_unit() {
   mkdir -p "$(dirname "$SYSTEMD_UNIT_PATH")"
   cat > "$SYSTEMD_UNIT_PATH" <<EOF
 [Unit]
-Description=Codex Web Workbench
+Description=Codex AW (AnyWhere) Workbench
 After=network-online.target
 Wants=network-online.target
 
@@ -225,7 +225,7 @@ run_doctor() {
   local port
   port="$(get_port)"
   local ok=1
-  echo "=== Codex Web 环境与服务诊断 (doctor) ==="
+  echo "=== Codex AW（AnyWhere）环境与服务诊断 (doctor) ==="
 
   # 1. Node.js >= 22.5 + node:sqlite
   if "$NODE_BIN" -e '

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Codex LAN v1.2.0 — Main Frontend Controller
+   Codex AW v1.2.0 — Main Frontend Controller
    Zero external dependencies · 100% Emoji-free · Theme UI Forge compliant
    ========================================================================== */
 
@@ -1254,7 +1254,7 @@ function renderTopbar() {
 
   if (!t) {
     backBtn?.classList.add('hidden');
-    titleEl.textContent = state.draftTitle || (state.draftCwd ? '新建编码草稿' : 'Codex LAN');
+    titleEl.textContent = state.draftTitle || (state.draftCwd ? '新建编码草稿' : 'Codex AW');
     const targetCwd = state.draftCwd || state.workspaces.defaultCwd;
     subEl.textContent = targetCwd
       ? `${state.draftCwd ? '草稿工作区' : '默认工作区'}：${targetCwd}`
@@ -1383,8 +1383,8 @@ function renderWelcomeCanvas() {
 
   return `
     <div class="empty-state">
-      <img src="icon.svg" alt="Codex LAN" class="empty-logo" style="width:58px;height:58px;border-radius:16px;margin-bottom:12px;" />
-      <h2>${state.draftCwd ? '新建 Codex 编码草稿' : 'Codex LAN 实时编码工作台'}</h2>
+      <img src="icon.svg" alt="Codex AW" class="empty-logo" style="width:58px;height:58px;border-radius:16px;margin-bottom:12px;" />
+      <h2>${state.draftCwd ? '新建 Codex 编码草稿' : 'Codex AW（AnyWhere）'}</h2>
       <p style="color:var(--text-muted);max-width:480px;margin:6px auto 16px;">${state.draftCwd ? `当前目标目录：${escapeHtml(state.draftCwd)}。直接输入指令发送即可自动创建线程，支持 @ 引用文件与 $ 调用 Skills。` : '直连本机 OpenAI Codex App Server，支持流式终端输出、实时 Git Diff 审阅、命令/文件审批卡片与旁路提问。'}</p>
       <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:20px;">
         <button type="button" class="btn btn-primary" data-action="open-new-thread">${ico('folder', 'ico-sm')} ${state.draftCwd ? '切换工作区目录' : '选择工作区新建'}</button>
@@ -5061,7 +5061,7 @@ function initUpdateGuard() {
         confirmBtn: '确认更新',
         updatingBtn: '正在更新',
         laterBtn: '稍后',
-        ariaLabel: 'Codex LAN 版本更新提示',
+        ariaLabel: 'Codex AW 版本更新提示',
       },
       parseResponse: (data) => ({
         version: normalizeSemver(data?.version),

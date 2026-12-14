@@ -83,13 +83,13 @@ export function normalizeBarkEndpoint(rawUrl) {
 }
 
 function buildBarkPayload({ title, body, group, sound, url, extraParams = {}, deviceKey = '', isPushApi = false }) {
-  const cleanTitle = String(title || 'Codex LAN').trim().slice(0, 120);
+  const cleanTitle = String(title || 'Codex AW').trim().slice(0, 120);
   const cleanBody = String(body || '').trim().slice(0, 1000) || cleanTitle;
   const payload = {
     ...extraParams,
     title: cleanTitle,
     body: cleanBody,
-    group: group || extraParams.group || 'Codex',
+    group: group || extraParams.group || 'Codex AW',
     sound: sound || extraParams.sound || 'bell',
   };
   if (url) payload.url = url;
@@ -104,7 +104,7 @@ function buildBarkPayload({ title, body, group, sound, url, extraParams = {}, de
   return payload;
 }
 
-export async function sendBark({ title, body, group = 'Codex', url = '', sound = '' }) {
+export async function sendBark({ title, body, group = 'Codex AW', url = '', sound = '' }) {
   const cfg = getConfig();
   const bark = cfg.bark || {};
   if (!bark.enabled || !bark.url) return { sent: false, reason: 'disabled' };
@@ -157,9 +157,9 @@ export async function notifyCodexEvent(kind, { title, body, url = '', threadId =
   const targetUrl = String(url || '').trim() || buildThreadDeepLink(threadId);
 
   return sendBark({
-    title: title || 'Codex LAN',
+    title: title || 'Codex AW',
     body: body || title || 'Codex 状态更新',
-    group: 'Codex',
+    group: 'Codex AW',
     url: targetUrl,
     sound: bark.sound || 'bell',
   });
@@ -171,9 +171,9 @@ export async function testBark(customUrl, sound = 'bell') {
     throw new Error('Bark 地址需以 https:// 或 http:// 开头');
   }
   const payload = buildBarkPayload({
-    title: 'Codex 内网版',
+    title: 'Codex AW',
     body: 'Bark 推送测试成功！任务完成、等待审批、需要输入或发生异常时将实时推送摘要。',
-    group: 'Codex',
+    group: 'Codex AW',
     url: resolvePublicBaseUrl(),
     sound,
     extraParams: target.extraParams,
