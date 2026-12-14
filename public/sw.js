@@ -1,4 +1,4 @@
-const CACHE = 'codex-lan-v1.3.0';
+const CACHE = 'codex-lan-v1.3.1';
 const SHELL = [
   './',
   './css/app.css',
