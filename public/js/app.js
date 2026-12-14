@@ -20,7 +20,7 @@ import {
   renderToolsTabHtml,
 } from './codex-render.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 
 const PALETTES = [
   { id: 'obsidian', name: '翡翠黑曜石', sub: 'Codex 默认 · 深邃曜石与翡翠终端', theme: 'dark', themeColor: '#070d0f', fullRow: true },

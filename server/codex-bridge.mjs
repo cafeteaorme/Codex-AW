@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const CLIENT_INFO = {
   name: 'codex-lan',
   title: 'Codex LAN',
-  version: '1.0.0',
+  version: '1.0.1',
 };
 
 const DEFAULT_RPC_TIMEOUT_MS = 45_000;
