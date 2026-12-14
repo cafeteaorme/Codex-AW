@@ -1,4 +1,4 @@
-const CACHE = 'codex-lan-v1.3.2';
+const CACHE = 'codex-lan-v1.4.0';
 const SHELL = [
   './',
   './css/app.css',
@@ -23,7 +23,6 @@ const SHELL = [
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}));
-  self.skipWaiting();
 });
 
 self.addEventListener('message', (e) => {
@@ -34,23 +33,36 @@ self.addEventListener('message', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))),
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (url.pathname.includes('/api/') || e.request.method !== 'GET') return;
+  const skipCacheWrite = url.searchParams.has('_ugv');
   e.respondWith(
     fetch(e.request)
       .then((res) => {
-        if (res.ok && url.origin === self.location.origin) {
+        if (!skipCacheWrite && res.ok && url.origin === self.location.origin) {
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
         }
         return res;
       })
-      .catch(() => caches.match(e.request)),
+      .catch(async () => {
+        const hit = await caches.match(e.request, { ignoreSearch: e.request.mode === 'navigate' });
+        if (hit) return hit;
+        if (e.request.mode === 'navigate') {
+          const shell = await caches.match('./');
+          if (shell) return shell;
+        }
+        return new Response('Offline', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      }),
   );
 });

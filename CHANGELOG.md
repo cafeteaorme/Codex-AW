@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0] - 2026-12-15
+
+### 安全加固、性能跃升与新特性
+- **安全沙箱与鉴权加固**：修复软链逃逸、macOS APFS 大小写绕过与敏感文件黑名单；工作区文件接口统一收口沙箱；修复 `codex-render.js` XSS；异步 `scrypt` 与可信代理校验；`serveStaticFile` 防崩。
+- **引擎、BTW、FTS5 与移动端全修**：修复 `codex-bridge` 重连竞态、`revert`/`compact` 幽灵复活、`BtwManager` 并发与隐藏线程泄漏、FTS5 增量回填与事务、公开版跨 AW Handoff 404（统一 `~/.config/aw-shared/`）、60Hz 流式全屏重绘卡顿、共享 `markdown.js` 单引号高亮错乱及手机横竖屏触控热区/输入框字号/菜单裁切。
+- **新特性**：高危命令风险雷达 + 文件审批 Diff 预览 + 上下文水位条、Diff 双列行号与自动换行、`Cmd+K` 万能指令面板、语音速记派单、长按状态灯诊断浮窗、会话一键复盘沉淀、SSE `Last-Event-ID` 续传、`codex-lan doctor --fix`、零依赖 `node:test` 与 GitHub Actions CI。
+- **离线缓存升级至 `codex-lan-v1.4.0`**。
+
 ## [1.3.2] - 2026-12-14
 
 ### 问题修复与体验增强

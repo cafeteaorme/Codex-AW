@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v1.3.0）
+## 核心特性（v1.4.0）
 
 ### 1. 原生 `codex app-server` 双模直连引擎
 - **共享 Daemon 优先 + 自动回退**：优先经由 `codex app-server proxy` 接入宿主机共享 `codex app-server daemon`（多端实时共享线程状态），若未启动或手动关闭则自动回退到独立托管 `codex app-server --listen stdio://`，并支持一键重连与连接态实时显示。
@@ -32,7 +32,7 @@
 - **结构化流式阅读**：流式 Markdown 语法高亮、可折叠推理摘要、可折叠命令终端输出流、语法着色实时 Diff / 文件补丁预览、实时 Plan 清单，以及账号 Rate Limits 与 Token 消耗面板。
 - **独立持久化「旁路提问（BTW）」工作台**：右侧专属页签支持围绕当前主线程开展多轮只读并行追问（底层使用隐藏注册的独立 Codex 线程，零污染主线程列表），支持单条或批量**「合并到主会话」**。
 - **运行中「停止 + 发送」双按钮 + 全文搜索**：输出期间可随时中断、立即插话或排入待发队列；内置 `node:sqlite` FTS5 全文检索、会话内搜索（`Cmd/Ctrl+Shift+F`）与一键导出 Markdown。
-- **快捷工作台（Skills / MCP / Prompt 模板）**：自动扫描本机 `~/.codex/skills` 与 `~/.agents/skills`，并内置可自定义保存的常用 Prompt 模板库。
+- **快捷工作台（Skills / MCP / Prompt 模板）与跨 AW 无缝接力**：自动扫描本机 `~/.codex/skills` 与 `~/.agents/skills`，内置可自定义保存的常用 Prompt 模板库；并通过中性共享目录 `~/.config/aw-shared/` 与 Antigravity AW 自动双向同步工作区书签、Bark 推送配置及 24 小时 TTL 原子会话交接包（Cross-AW Handoff）。
 
 ### 3. 精致阅读、多端自适应与 PWA 体验
 - **双 UI 风格 × 5 套深浅配色 × 字体缩放**：提供「精工玻璃版 / 经典原版」双风格、5 套深浅配色、按设备独立记忆的 `85%–130%` 字体缩放与纯 Web Audio 程序化微音效。
@@ -132,18 +132,20 @@ CODEX_LAN_INIT_PIN="请替换为你的口令" ./scripts/install.sh --yes
 ## 常用运维命令（`codex-lan`）
 
 ```bash
-codex-lan doctor            # 全链路自检（Node/sqlite、codex、app-server daemon、配置、/api/health）
+codex-lan doctor            # 全链路自检（Node/sqlite、codex、daemon、配置权限、守护 PATH、Tailscale 与 /api/health）
+codex-lan doctor --fix      # 自动修复配置权限(0600)、刷新守护 PATH 并安全重启服务
 codex-lan status            # 查看服务健康状态与局域网 / Tailscale 地址
 codex-lan daemon status     # 查看共享 codex app-server daemon 状态
 codex-lan daemon start      # 启动共享 codex app-server daemon
 codex-lan daemon stop       # 停止共享 codex app-server daemon
 codex-lan qr                # 打印访问地址（已装 qrencode 或 python qrcode 时输出终端二维码）
 codex-lan start             # 启动常驻守护进程（macOS launchd / Linux systemd --user）
-codex-lan restart           # 热重启服务（更新代码或修改端口后使用）
+codex-lan restart           # 完整卸载重装并热重启服务（更新代码、端口或 Node 路径后使用）
 codex-lan stop              # 停止后台服务
 codex-lan logs              # 实时查看 stdout / stderr 日志
 codex-lan reset-pin         # 重新设置登录访问口令（支持 CODEX_LAN_NEW_PIN 非交互修改）
 codex-lan uninstall-daemon  # 卸载开机自启守护进程
+node --test tests/core.test.mjs  # 运行零外部依赖核心单测套件
 ```
 
 ---
@@ -156,10 +158,12 @@ codex-lan uninstall-daemon  # 卸载开机自启守护进程
 | `CODEX_LAN_HOST` | `0.0.0.0` | 监听地址（`0.0.0.0` 同时监听局域网与 Tailscale） |
 | `CODEX_LAN_INIT_PIN` | 随机 6 位 | 首次初始化 `config.json` 时的初始访问口令 |
 | `CODEX_LAN_CONFIG_DIR` | `~/.config/codex-lan` | 自定义配置与数据目录（支持多开实例） |
+| `AW_SHARED_CONFIG_DIR` | `~/.config/aw-shared` | 跨 AW（Codex / Antigravity）中性共享目录（同步书签、Bark 配置与 `handoffs/` 原子交接包） |
 | `CODEX_BIN` | 自动探测 | 手动指定 `codex` 可执行文件路径 |
 | `~/.config/codex-lan/config.json` | `0600` | 本地持久化配置（端口、口令 scrypt 哈希、工作区书签、线程标注、Bark 配置） |
 | `~/.config/codex-lan/search.db` | `0600` | 本地 SQLite FTS5 线程全文索引 |
 | `~/.config/codex-lan/btw-threads/` | `0700` | 按主线程 ID 持久化的旁路提问多轮记录 |
+| `~/.config/aw-shared/handoffs/` | `0700` | 跨 AW 原子交接包目录（24 小时自动 TTL 过期清理） |
 
 ---
 

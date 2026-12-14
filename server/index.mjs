@@ -16,7 +16,7 @@ import {
   registerSharedSyncAdapter,
   syncConfigFromShared,
   setPin,
-  verifyLogin,
+  verifyLoginAsync,
   validateSessionToken,
   listActiveDevices,
   revokeSession,
@@ -49,7 +49,7 @@ import {
   readThreadMeta,
   readSpawnSummaryMap,
   readSpawnEdges,
-  readRolloutTurnTimestamps,
+  readRolloutTurnTimestampsAsync,
   createCodexSqliteWatcher,
 } from './codex-sqlite.mjs';
 import {
@@ -60,6 +60,7 @@ import {
 } from './git-inspector.mjs';
 import {
   buildNetworkContext,
+  resolveAllowedLocalPath,
   inspectLocalFileMeta,
   serveLocalBrowseFile,
   proxyLocalHttpService,
@@ -135,25 +136,49 @@ const btwManager = new BtwManager(codexBridge);
 // threadId -> Array<{ queueId, text, input, model, effort, sandbox, approvalPolicy, cwd, createdAt }>
 const threadQueues = new Map();
 const sseClients = new Set();
+const SSE_RING_BUFFER_MAX = 200;
+const SSE_MAX_WRITABLE_BYTES = 512 * 1024;
+let sseSeq = 0;
+const sseRingBuffer = []; // Array<{ id, frame }>
+
+function evictSseClient(res) {
+  sseClients.delete(res);
+  try {
+    if (!res.destroyed) res.destroy();
+  } catch {}
+}
 
 function broadcastSse(payload) {
-  const data = `data: ${JSON.stringify(payload)}\n\n`;
-  for (const res of sseClients) {
+  const id = ++sseSeq;
+  const frame = `id: ${id}\ndata: ${JSON.stringify(payload)}\n\n`;
+  sseRingBuffer.push({ id, frame });
+  if (sseRingBuffer.length > SSE_RING_BUFFER_MAX) {
+    sseRingBuffer.shift();
+  }
+  for (const res of [...sseClients]) {
+    if (res.writableEnded || res.destroyed || res.writableLength > SSE_MAX_WRITABLE_BYTES) {
+      evictSseClient(res);
+      continue;
+    }
     try {
-      res.write(data);
+      res.write(frame);
     } catch {
-      sseClients.delete(res);
+      evictSseClient(res);
     }
   }
 }
 
 // Keep mobile Safari & Tailscale proxies alive
 const heartbeatTimer = setInterval(() => {
-  for (const res of sseClients) {
+  for (const res of [...sseClients]) {
+    if (res.writableEnded || res.destroyed || res.writableLength > SSE_MAX_WRITABLE_BYTES) {
+      evictSseClient(res);
+      continue;
+    }
     try {
       res.write(': ping\n\n');
     } catch {
-      sseClients.delete(res);
+      evictSseClient(res);
     }
   }
 }, 20_000);
@@ -290,7 +315,7 @@ function normalizeThreadSummary(rawThread, annMap = null, sqliteMetaMap = null, 
   };
 }
 
-function normalizeTurnsWithTimestamps(rawTurns = [], rawThread = null, sqMeta = null) {
+async function normalizeTurnsWithTimestamps(rawTurns = [], rawThread = null, sqMeta = null) {
   const turns = Array.isArray(rawTurns) ? rawTurns : [];
   if (turns.length === 0) return [];
 
@@ -303,7 +328,7 @@ function normalizeTurnsWithTimestamps(rawTurns = [], rawThread = null, sqMeta = 
   });
 
   const rolloutTsMap = needsRolloutFallback && sqMeta?.rolloutPath
-    ? readRolloutTurnTimestamps(sqMeta.rolloutPath)
+    ? await readRolloutTurnTimestampsAsync(sqMeta.rolloutPath)
     : null;
   const fallbackThreadCreatedIso = toIso(rawThread?.createdAt) || toIso(sqMeta?.createdAtMs) || '';
 
@@ -385,8 +410,8 @@ function flattenTurnsToItems(turns = [], liveState = null) {
     }
   }
 
-  // Merge in-flight streaming items that aren't in persisted turns yet (or update active items)
-  if (liveState?.streamingItems) {
+  // Merge in-flight streaming items ONLY while a turn is actively running
+  if (liveState?.activeTurnId && liveState?.streamingItems) {
     for (const sItem of Object.values(liveState.streamingItems)) {
       if (!sItem || !sItem.id) continue;
       const idx = items.findIndex((x) => x.id === sItem.id);
@@ -417,13 +442,13 @@ function flattenTurnsToItems(turns = [], liveState = null) {
   return items;
 }
 
-function normalizeFullThread(rawThread) {
+async function normalizeFullThread(rawThread) {
   const id = String(rawThread?.id || '');
   const sqMeta = readThreadMeta(id);
   const summary = normalizeThreadSummary(rawThread);
   const live = codexBridge.getThreadLiveState(summary.id);
   const edges = readSpawnEdges(summary.id);
-  const turns = normalizeTurnsWithTimestamps(rawThread?.turns || [], rawThread, sqMeta);
+  const turns = await normalizeTurnsWithTimestamps(rawThread?.turns || [], rawThread, sqMeta);
   const items = flattenTurnsToItems(turns, live);
   const queuedTurns = (threadQueues.get(summary.id) || []).map((q) => ({
     queueId: q.queueId,
@@ -508,13 +533,30 @@ function buildCodexTurnInput(body = {}) {
   const attachments = Array.isArray(body.attachments) ? body.attachments : [];
   for (const att of attachments) {
     if (!att || typeof att !== 'object') continue;
-    if (att.kind === 'image' && att.savedPath && fs.existsSync(att.savedPath)) {
-      input.push({ type: 'localImage', path: att.savedPath });
-    } else if (att.savedPath) {
+    // Resolve uploaded files strictly via storedName -> resolveUploadPath() (never trust client att.savedPath)
+    let storedName = typeof att.storedName === 'string' ? att.storedName.trim() : '';
+    if (!storedName && typeof att.previewUrl === 'string' && att.previewUrl.includes('api/uploads/')) {
+      const seg = att.previewUrl.split('api/uploads/').pop().split('?')[0];
+      try {
+        storedName = decodeURIComponent(seg);
+      } catch {
+        storedName = '';
+      }
+    }
+    if (!storedName) continue;
+    let verifiedPath = '';
+    try {
+      verifiedPath = resolveUploadPath(storedName);
+    } catch {
+      continue;
+    }
+    if (att.kind === 'image') {
+      input.push({ type: 'localImage', path: verifiedPath });
+    } else {
       const preview = typeof att.textPreview === 'string' && att.textPreview.trim()
         ? `\n\`\`\`\n${att.textPreview.slice(0, 4000)}\n\`\`\``
         : '';
-      textParts.push(`[附件: ${att.name || path.basename(att.savedPath)} | 路径: ${att.savedPath}]${preview}`);
+      textParts.push(`[附件: ${att.name || path.basename(verifiedPath)} | 路径: ${verifiedPath}]${preview}`);
     }
   }
 
@@ -562,7 +604,9 @@ async function startTurnWithAutoResume(threadId, params) {
 async function dispatchTurnForThread(threadId, body = {}) {
   const input = buildCodexTurnInput(body);
   if (input.length === 0) {
-    throw new Error('发送内容不能为空');
+    const err = new Error('发送内容不能为空');
+    err.status = 400;
+    throw err;
   }
 
   const cfg = getConfig();
@@ -631,32 +675,39 @@ async function dispatchTurnForThread(threadId, body = {}) {
     queue.unshift(queueItem);
     threadQueues.set(threadId, queue);
     await codexBridge.interruptTurn(threadId).catch(() => {});
+    const afterLive = codexBridge.getThreadLiveState(threadId);
+    if (!afterLive.activeTurnId && afterLive.status !== 'active') {
+      await drainNextQueuedTurn(threadId).catch(() => {});
+    }
   } else {
     queue.push(queueItem);
     threadQueues.set(threadId, queue);
   }
 
-  const queuedTurns = queue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
+  const latestQueue = threadQueues.get(threadId) || [];
+  const queuedTurns = latestQueue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
   broadcastSse({
     type: 'turn_queued',
     threadId,
     queueId: queueItem.queueId,
-    queuedCount: queue.length,
+    queuedCount: latestQueue.length,
     queuedTurns,
     ts: Date.now(),
   });
 
   return {
     ok: true,
-    action: 'queued',
+    action: latestQueue.some((q) => q.queueId === queueItem.queueId) ? 'queued' : 'started',
     interrupted: effectiveMode === 'interrupt',
     queueId: queueItem.queueId,
-    queuedCount: queue.length,
+    queuedCount: latestQueue.length,
     queuedTurns,
   };
 }
 
 async function drainNextQueuedTurn(threadId) {
+  const live = codexBridge.getThreadLiveState(threadId);
+  if (live.activeTurnId || live.status === 'active') return;
   const queue = threadQueues.get(threadId);
   if (!queue || queue.length === 0) return;
   const next = queue.shift();
@@ -982,12 +1033,49 @@ async function fetchPeerWorkbenchStatus({ fresh = false } = {}) {
   return payload;
 }
 
+function makeHttpError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function safeDecodeUriSegment(raw) {
+  try {
+    return decodeURIComponent(String(raw ?? ''));
+  } catch {
+    throw makeHttpError('无效的 URL 路径编码', 400);
+  }
+}
+
+function getExtraAllowedRoots(cfg = getConfig()) {
+  const pinned = Array.isArray(cfg.pinnedWorkspaces)
+    ? cfg.pinnedWorkspaces.map((w) => (typeof w === 'string' ? w : w?.path)).filter(Boolean)
+    : [];
+  return [cfg.defaultCwd, ...pinned].filter(Boolean);
+}
+
+function isLoopbackRemoteAddress(addr) {
+  const ip = String(addr || '').trim().replace(/^::ffff:/, '');
+  return ip === '127.0.0.1' || ip === '::1' || /^127\.\d+\.\d+\.\d+$/.test(ip);
+}
+
+function formatByteLimit(maxBytes) {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return `${mb}MB`;
+  }
+  if (maxBytes >= 1024) {
+    return `${Math.round(maxBytes / 1024)}KB`;
+  }
+  return `${maxBytes}B`;
+}
+
 function saveHandoffRecord(record) {
   if (typeof workbenchBridge.writeHandoffRecord === 'function') {
     return workbenchBridge.writeHandoffRecord(record);
   }
   const id = String(record?.id || '').trim();
-  if (!HANDOFF_ID_RE.test(id)) throw new Error('无效的交接 ID');
+  if (!HANDOFF_ID_RE.test(id)) throw makeHttpError('无效的交接 ID', 400);
   fs.mkdirSync(LOCAL_HANDOFFS_DIR, { recursive: true, mode: 0o700 });
   try {
     const now = Date.now();
@@ -1116,9 +1204,12 @@ function parseCookies(req) {
 }
 
 function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
-  return req.socket?.remoteAddress || 'unknown';
+  const remoteAddr = req.socket?.remoteAddress || 'unknown';
+  if (isLoopbackRemoteAddress(remoteAddr)) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  }
+  return remoteAddr;
 }
 
 function sendJson(res, status, obj, extraHeaders = {}) {
@@ -1134,18 +1225,32 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 function readRawBody(req, maxBytes = 24 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
     const chunks = [];
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error('请求体过大（超过 24MB 限制）'));
+        finish(makeHttpError(`请求体过大（超过 ${formatByteLimit(maxBytes)} 限制）`, 413));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => finish(null, Buffer.concat(chunks)));
+    req.on('aborted', () => finish(makeHttpError('客户端中止了请求上传', 400)));
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        finish(makeHttpError('请求连接提前关闭', 400));
+      }
+    });
+    req.on('error', (err) => finish(err));
   });
 }
 
@@ -1155,13 +1260,13 @@ async function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
   try {
     return JSON.parse(buf.toString('utf8'));
   } catch {
-    throw new Error('无效的 JSON 请求体');
+    throw makeHttpError('无效的 JSON 请求体', 400);
   }
 }
 
 function parseMultipartSingleFile(buf, contentType) {
   const m = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
-  if (!m) throw new Error('无效的 multipart/form-data 边界');
+  if (!m) throw makeHttpError('无效的 multipart/form-data 边界', 400);
   const boundary = m[1] || m[2];
   const delim = Buffer.from(`--${boundary}`);
   const headerSep = Buffer.from('\r\n\r\n');
@@ -1191,15 +1296,18 @@ function parseMultipartSingleFile(buf, contentType) {
     }
     pos = nextPos;
   }
-  throw new Error('未在表单中找到上传文件');
+  throw makeHttpError('未在表单中找到上传文件', 400);
 }
 
-function requireAuth(req, res) {
+function extractAuthToken(req) {
   const cookies = parseCookies(req);
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const token = cookies[COOKIE_NAME] || bearer;
-  const session = validateSessionToken(token);
+  return cookies[COOKIE_NAME] || bearer;
+}
+
+function requireAuth(req, res) {
+  const session = validateSessionToken(extractAuthToken(req));
   if (!session) {
     sendJson(res, 401, { ok: false, error: '未登录或会话已过期', code: 'UNAUTHORIZED' });
     return null;
@@ -1207,17 +1315,31 @@ function requireAuth(req, res) {
   return session;
 }
 
-function serveStaticFile(res, filePath) {
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    res.writeHead(404);
+const UNSAFE_INLINE_EXTS = new Set(['.html', '.htm', '.svg']);
+
+function serveStaticFile(req, res, filePath, opts = {}) {
+  let stat;
+  try {
+    fs.accessSync(filePath, fs.constants.R_OK);
+    stat = fs.statSync(filePath);
+  } catch (err) {
+    const code = err?.code === 'EACCES' || err?.code === 'EPERM' ? 403 : 404;
+    res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(code === 403 ? 'Forbidden' : 'Not Found');
+    return;
+  }
+  if (!stat.isFile()) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
   }
+
   const mime = getMimeType(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath);
   const isFont = ext === '.woff2' || ext === '.woff';
   const noCache = ext === '.html' || ext === '.js' || ext === '.css' || base === 'sw.js';
+  const isHead = req?.method === 'HEAD';
 
   if (path.resolve(filePath) === path.join(PUBLIC_DIR, 'index.html')) {
     const raw = fs.readFileSync(filePath, 'utf8');
@@ -1228,25 +1350,51 @@ function serveStaticFile(res, filePath) {
         '</head>',
         `  <meta name="app-build" content="${SERVER_BUILD_HASH}" />\n  <meta name="app-version" content="v${APP_VERSION}" />\n</head>`,
       );
+    const bodyBuf = Buffer.from(injected, 'utf8');
     res.writeHead(200, {
       'Content-Type': mime,
+      'Content-Length': bodyBuf.length,
       'Cache-Control': 'no-cache',
     });
-    res.end(injected);
+    res.end(isHead ? undefined : bodyBuf);
     return;
   }
 
   const headers = {
     'Content-Type': mime,
-    'Cache-Control': isFont
-      ? 'public, max-age=31536000, immutable'
-      : (noCache ? 'no-cache' : 'public, max-age=3600'),
+    'Content-Length': stat.size,
+    'Cache-Control': opts.noStore
+      ? 'private, no-store'
+      : (isFont
+          ? 'public, max-age=31536000, immutable'
+          : (noCache ? 'no-cache' : 'public, max-age=3600')),
   };
   if (base === 'sw.js') {
     headers['Service-Worker-Allowed'] = '/';
   }
+  if (opts.sandboxUnsafe && UNSAFE_INLINE_EXTS.has(ext)) {
+    const asciiFallback = base.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '') || 'download';
+    headers['Content-Disposition'] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(base)}`;
+    headers['Content-Security-Policy'] = 'sandbox';
+  }
   res.writeHead(200, headers);
-  fs.createReadStream(filePath).pipe(res);
+  if (isHead) {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Internal Server Error');
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
 }
 
 // --- Changelog Parser ---
@@ -1707,10 +1855,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (p === '/api/auth/status' && method === 'GET') {
-    const cookies = parseCookies(req);
-    const authHeader = req.headers.authorization || '';
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const session = validateSessionToken(cookies[COOKIE_NAME] || bearer);
+    const session = validateSessionToken(extractAuthToken(req));
     return sendJson(res, 200, {
       ok: true,
       authenticated: Boolean(session),
@@ -1720,7 +1865,7 @@ async function handleApi(req, res, urlObj) {
 
   if (p === '/api/auth/login' && method === 'POST') {
     const body = await readJsonBody(req, 8192);
-    const result = verifyLogin(body.pin, getClientIp(req), req.headers['user-agent']);
+    const result = await verifyLoginAsync(body.pin, getClientIp(req), req.headers['user-agent']);
     if (!result.ok) {
       return sendJson(res, result.status || 401, { ok: false, error: result.error });
     }
@@ -1740,8 +1885,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (p === '/api/auth/logout' && method === 'POST') {
-    const cookies = parseCookies(req);
-    const session = validateSessionToken(cookies[COOKIE_NAME]);
+    const session = validateSessionToken(extractAuthToken(req));
     if (session) revokeSession(session.id);
     const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
     const clearCookie = `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`;
@@ -1765,16 +1909,58 @@ async function handleApi(req, res, urlObj) {
     const pendingApprovals = codexBridge
       .listPendingApprovals()
       .filter((a) => !a.threadId || !isBtwThreadId(a.threadId));
-    res.write(`data: ${JSON.stringify({
+    const connectedPayload = {
       type: 'connected',
       ts: Date.now(),
+      lastEventId: sseSeq,
       codexStatus: codexBridge.getStatus(),
       pendingApprovals,
       rateLimits: codexBridge.getLatestRateLimits(),
-    })}\n\n`);
+    };
+    res.write(`id: ${sseSeq}\ndata: ${JSON.stringify(connectedPayload)}\n\n`);
+
+    const rawLastId = req.headers['last-event-id'] || urlObj.searchParams.get('lastEventId') || '';
+    const lastId = Number.parseInt(String(rawLastId).trim(), 10);
+    if (Number.isFinite(lastId) && lastId > 0 && lastId < sseSeq) {
+      for (const item of sseRingBuffer) {
+        if (item.id > lastId) {
+          try {
+            res.write(item.frame);
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+
+    const cleanup = () => {
+      sseClients.delete(res);
+    };
     sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
+  }
+
+  // --- Diagnostics ---
+
+  if (p === '/api/diagnostics' && method === 'GET') {
+    const status = codexBridge.getStatus();
+    const mem = process.memoryUsage();
+    return sendJson(res, 200, {
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+      memRssMb: Math.round((mem.rss / (1024 * 1024)) * 10) / 10,
+      sseClients: sseClients.size,
+      connectionMode: status.mode || 'disconnected',
+      connectionState: status.state,
+      pendingApprovals: status.pendingApprovalsCount,
+      activeTurns: status.activeTurnsCount,
+      port: PORT,
+      version: `v${APP_VERSION}`,
+      nodeVersion: process.version,
+    });
   }
 
   // --- Config & Notifications ---
@@ -1806,7 +1992,26 @@ async function handleApi(req, res, urlObj) {
     if (typeof body.autoStartDaemon === 'boolean') patch.autoStartDaemon = body.autoStartDaemon;
     if (typeof body.peerWorkbenchUrl === 'string') patch.peerWorkbenchUrl = body.peerWorkbenchUrl.trim();
     if (typeof body.publicBaseUrl === 'string') patch.publicBaseUrl = body.publicBaseUrl.trim();
-    if (Array.isArray(body.pinnedWorkspaces)) patch.pinnedWorkspaces = body.pinnedWorkspaces.slice(0, 30);
+    if (Array.isArray(body.pinnedWorkspaces)) {
+      const cleanedPinned = [];
+      const seenPaths = new Set();
+      for (const item of body.pinnedWorkspaces) {
+        const rawPath = typeof item === 'string'
+          ? item.trim()
+          : (item && typeof item === 'object' && typeof item.path === 'string' ? item.path.trim() : '');
+        if (!rawPath || rawPath.includes('\0')) continue;
+        const normPath = path.resolve(rawPath);
+        if (seenPaths.has(normPath)) continue;
+        seenPaths.add(normPath);
+        const rawName = (item && typeof item === 'object' && typeof item.name === 'string')
+          ? item.name.trim()
+          : '';
+        const name = (rawName || path.basename(normPath) || normPath).slice(0, 60);
+        cleanedPinned.push({ name, path: normPath });
+        if (cleanedPinned.length >= 30) break;
+      }
+      patch.pinnedWorkspaces = cleanedPinned;
+    }
     if (Array.isArray(body.customPrompts)) patch.customPrompts = body.customPrompts.slice(0, 40);
     if (Array.isArray(body.quickPhrases)) patch.quickPhrases = body.quickPhrases.slice(0, 16);
     if (body.bark && typeof body.bark === 'object') {
@@ -1931,7 +2136,7 @@ async function handleApi(req, res, urlObj) {
   let m;
 
   if ((m = p.match(/^\/api\/handoff\/([^/]+)$/)) && method === 'GET') {
-    const hid = decodeURIComponent(m[1]);
+    const hid = safeDecodeUriSegment(m[1]);
     const record = loadHandoffRecord(hid);
     if (!record) {
       return sendJson(res, 404, { ok: false, error: '交接包不存在或已过期' });
@@ -2115,7 +2320,7 @@ async function handleApi(req, res, urlObj) {
     }
     upsertAnnotation(rawThread.id, annPatch, { manual: Boolean(body.title) });
 
-    const thread = normalizeFullThread(rawThread);
+    const thread = await normalizeFullThread(rawThread);
     searchIndex.indexThread({
       threadId: thread.id,
       title: thread.title,
@@ -2130,14 +2335,14 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'GET') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const includeTurns = urlObj.searchParams.get('turns') !== '0';
     const readRes = await codexBridge.readThread(tid, { includeTurns });
     const rawThread = readRes?.thread;
     if (!rawThread) {
       return sendJson(res, 404, { ok: false, error: '未找到指定会话' });
     }
-    const thread = normalizeFullThread(rawThread);
+    const thread = await normalizeFullThread(rawThread);
     if (includeTurns && !isBtwThreadId(tid)) {
       try {
         searchIndex.indexThread({
@@ -2155,7 +2360,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'PATCH') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 16384);
     const annPatch = {};
 
@@ -2187,27 +2392,32 @@ async function handleApi(req, res, urlObj) {
       ? normalizeThreadSummary(readRes.thread, null, null, readSpawnSummaryMap())
       : { id: tid, ...annPatch };
 
-    searchIndex.indexThread({
-      threadId: tid,
-      title: thread.title,
-      cwd: thread.cwd,
-      updatedAt: thread.lastActivityMs || Date.now(),
-      archived: Boolean(thread.archived),
-      partial: true,
-    });
+    if (!isBtwThreadId(tid)) {
+      const affectsSearch = typeof annPatch.title === 'string' || typeof annPatch.archived === 'boolean';
+      if (affectsSearch) {
+        searchIndex.indexThread({
+          threadId: tid,
+          title: thread.title,
+          cwd: thread.cwd,
+          updatedAt: thread.lastActivityMs || 0,
+          archived: Boolean(thread.archived),
+          partial: true,
+        });
+      }
 
-    broadcastSse({
-      type: 'thread_updated',
-      method: 'local/patch',
-      threadId: tid,
-      thread,
-      ts: Date.now(),
-    });
+      broadcastSse({
+        type: 'thread_updated',
+        method: 'local/patch',
+        threadId: tid,
+        thread,
+        ts: Date.now(),
+      });
+    }
     return sendJson(res, 200, { ok: true, thread });
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'DELETE') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     threadQueues.delete(tid);
     try {
       await codexBridge.deleteThread(tid);
@@ -2222,7 +2432,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/fork$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 16384);
     const forkRes = await codexBridge.forkThread(tid, {
       cwd: body.cwd || undefined,
@@ -2235,7 +2445,7 @@ async function handleApi(req, res, urlObj) {
     if (!rawThread?.id) {
       throw new Error('分支会话创建失败');
     }
-    const thread = normalizeFullThread(rawThread);
+    const thread = await normalizeFullThread(rawThread);
     searchIndex.indexThread({
       threadId: thread.id,
       title: thread.title,
@@ -2249,7 +2459,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/compact$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     let result;
     try {
       result = await codexBridge.compactThread(tid);
@@ -2266,7 +2476,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/revert$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 8192);
     let beforeTurnId = String(body.beforeTurnId || body.turnId || '').trim();
     if (!beforeTurnId) {
@@ -2274,13 +2484,13 @@ async function handleApi(req, res, urlObj) {
       const readRes = await codexBridge.readThread(tid, { includeTurns: true });
       const turns = Array.isArray(readRes?.thread?.turns) ? readRes.thread.turns : [];
       if (turns.length === 0) {
-        throw new Error('当前会话没有可回退的轮次');
+        throw makeHttpError('当前会话没有可回退的轮次', 400);
       }
       const targetIdx = Math.max(0, turns.length - numTurns);
       beforeTurnId = turns[targetIdx]?.id || '';
     }
     if (!beforeTurnId) {
-      throw new Error('无法确定回退目标轮次 ID');
+      throw makeHttpError('无法确定回退目标轮次 ID', 400);
     }
     try {
       await codexBridge.revertThread(tid, beforeTurnId);
@@ -2293,9 +2503,10 @@ async function handleApi(req, res, urlObj) {
         throw err;
       }
     }
+    threadQueues.delete(tid);
     const afterRes = await codexBridge.readThread(tid, { includeTurns: true });
-    const thread = afterRes?.thread ? normalizeFullThread(afterRes.thread) : null;
-    if (afterRes?.thread) {
+    const thread = afterRes?.thread ? await normalizeFullThread(afterRes.thread) : null;
+    if (afterRes?.thread && !isBtwThreadId(tid)) {
       searchIndex.indexThread({
         threadId: tid,
         title: thread.title,
@@ -2306,16 +2517,26 @@ async function handleApi(req, res, urlObj) {
         partial: false,
       });
     }
+    if (!isBtwThreadId(tid)) {
+      broadcastSse({
+        type: 'thread_updated',
+        method: 'local/revert',
+        threadId: tid,
+        beforeTurnId,
+        thread,
+        ts: Date.now(),
+      });
+    }
     return sendJson(res, 200, { ok: true, beforeTurnId, thread });
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/export$/)) && method === 'GET') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const readRes = await codexBridge.readThread(tid, { includeTurns: true });
     if (!readRes?.thread) {
       return sendJson(res, 404, { ok: false, error: '未找到指定会话' });
     }
-    const thread = normalizeFullThread(readRes.thread);
+    const thread = await normalizeFullThread(readRes.thread);
     const markdown = exportThreadToMarkdown(thread);
     const safeTitle = String(thread.title || tid)
       .replace(/[\\/:*?"<>|\r\n]/g, '_')
@@ -2337,15 +2558,15 @@ async function handleApi(req, res, urlObj) {
   // --- Turns ---
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/turns$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 24 * 1024 * 1024);
     const result = await dispatchTurnForThread(tid, body);
     return sendJson(res, 200, result);
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/queue\/([^/]+)$/)) && method === 'DELETE') {
-    const tid = decodeURIComponent(m[1]);
-    const qid = decodeURIComponent(m[2]);
+    const tid = safeDecodeUriSegment(m[1]);
+    const qid = safeDecodeUriSegment(m[2]);
     const queue = (threadQueues.get(tid) || []).filter((q) => q.queueId !== qid);
     if (queue.length > 0) threadQueues.set(tid, queue);
     else threadQueues.delete(tid);
@@ -2361,8 +2582,8 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/queue\/([^/]+)\/promote$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
-    const qid = decodeURIComponent(m[2]);
+    const tid = safeDecodeUriSegment(m[1]);
+    const qid = safeDecodeUriSegment(m[2]);
     const queue = threadQueues.get(tid) || [];
     const idx = queue.findIndex((q) => q.queueId === qid);
     if (idx < 0) {
@@ -2418,7 +2639,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/interrupt$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 4096);
     if (body.clearQueue) threadQueues.delete(tid);
     const result = await codexBridge.interruptTurn(tid, body.turnId || null);
@@ -2426,7 +2647,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/review$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 16384);
     let target = body.target;
     if (!target) {
@@ -2459,7 +2680,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/approvals\/([^/]+)$/)) && method === 'POST') {
-    const rawReqId = decodeURIComponent(m[1]);
+    const rawReqId = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 32768);
     const pending = codexBridge.listPendingApprovals().find((a) => String(a.requestId) === String(rawReqId));
     const responsePayload = buildApprovalResponsePayload(pending, body);
@@ -2470,13 +2691,13 @@ async function handleApi(req, res, urlObj) {
   // --- BTW Side-Question Workbench ---
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw$/)) && method === 'GET') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const data = btwManager.getThread(tid);
     return sendJson(res, 200, { ok: true, threadId: tid, ...data });
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/ask$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 65536);
     const resAsk = await btwManager.ask(tid, {
       question: body.question,
@@ -2488,27 +2709,34 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/cancel$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const resCancel = await btwManager.cancel(tid);
     return sendJson(res, 200, resCancel);
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/merge$/)) && method === 'POST') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const body = await readJsonBody(req, 32768);
     const btwIds = Array.isArray(body.btwIds)
       ? body.btwIds
       : (body.btwId ? [body.btwId] : null);
-    const merged = btwManager.merge(tid, { btwIds });
-
     const sendToMain = body.sendToMain === true;
+
+    let merged;
     let turnResult = null;
     if (sendToMain) {
+      // Only remove merged entries from disk AFTER dispatchTurnForThread succeeds
+      const prepared = btwManager.prepareMerge(tid, { btwIds });
       turnResult = await dispatchTurnForThread(tid, {
-        text: merged.prompt,
+        text: prepared.prompt,
         mode: body.mode || undefined,
       });
+      const entries = btwManager.removeMergedEntries(tid, prepared.mergedIds);
+      merged = { prompt: prepared.prompt, mergedIds: prepared.mergedIds, entries };
+    } else {
+      merged = btwManager.merge(tid, { btwIds });
     }
+
     return sendJson(res, 200, {
       ok: true,
       sent: sendToMain,
@@ -2520,7 +2748,7 @@ async function handleApi(req, res, urlObj) {
   }
 
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw$/)) && method === 'DELETE') {
-    const tid = decodeURIComponent(m[1]);
+    const tid = safeDecodeUriSegment(m[1]);
     const btwId = urlObj.searchParams.get('btwId') || '';
     const entries = await btwManager.delete(tid, btwId);
     return sendJson(res, 200, { ok: true, entries });
@@ -2583,42 +2811,55 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (p === '/api/workspace/tree' && method === 'GET') {
-    const dir = urlObj.searchParams.get('path') || getConfig().defaultCwd;
+    const cfg = getConfig();
+    const dir = urlObj.searchParams.get('path') || cfg.defaultCwd;
+    const check = resolveAllowedLocalPath(dir, getExtraAllowedRoots(cfg));
+    if (!check.ok) {
+      return sendJson(res, check.statusCode || 403, { ok: false, error: check.error });
+    }
+    if (!check.isDir) {
+      return sendJson(res, 400, { ok: false, error: `不是目录: ${check.resolved}` });
+    }
     const showHidden = urlObj.searchParams.get('hidden') === '1';
     const dirsOnly = urlObj.searchParams.get('dirsOnly') === '1';
-    const result = listDirectory(dir, { showHidden, dirsOnly });
+    const result = listDirectory(check.realPath, { showHidden, dirsOnly });
     return sendJson(res, 200, { ok: true, ...result });
   }
 
-  if (p === '/api/workspace/file' && method === 'GET') {
+  if (p === '/api/workspace/file' && (method === 'GET' || method === 'HEAD')) {
+    const cfg = getConfig();
     const target = urlObj.searchParams.get('path') || '';
     if (!target) {
       return sendJson(res, 400, { ok: false, error: '缺少 path 参数' });
     }
-    if (urlObj.searchParams.get('raw') === '1') {
-      return serveStaticFile(res, path.resolve(target));
+    const check = resolveAllowedLocalPath(target, getExtraAllowedRoots(cfg));
+    if (!check.ok) {
+      return sendJson(res, check.statusCode || 403, { ok: false, error: check.error });
     }
-    const preview = readFilePreview(target);
+    if (!check.isFile) {
+      return sendJson(res, 400, { ok: false, error: '目标不是文件' });
+    }
+    if (urlObj.searchParams.get('raw') === '1') {
+      return serveStaticFile(req, res, check.realPath, { noStore: true, sandboxUnsafe: true });
+    }
+    const preview = readFilePreview(check.realPath);
     return sendJson(res, 200, { ok: true, ...preview });
   }
 
   // --- Network Context, Path-Preserving Local File Browse & Loopback Proxy ---
   if (p === '/api/network/context' && method === 'GET') {
-    const cfg = getConfig();
-    return sendJson(res, 200, buildNetworkContext(req, { port: cfg.port || 8788, service: 'codex-aw' }));
+    return sendJson(res, 200, buildNetworkContext(req, { port: PORT, service: 'codex-aw' }));
   }
 
   if (p === '/api/fs/meta' && method === 'GET') {
-    const cfg = getConfig();
-    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const extraRoots = getExtraAllowedRoots();
     const target = urlObj.searchParams.get('path') || '';
     const meta = inspectLocalFileMeta(target, extraRoots);
     return sendJson(res, meta.ok ? 200 : (meta.statusCode || 400), meta);
   }
 
   if (p.startsWith('/api/fs/browse/') && (method === 'GET' || method === 'HEAD')) {
-    const cfg = getConfig();
-    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const extraRoots = getExtraAllowedRoots();
     const subPath = p.slice('/api/fs/browse/'.length);
     const download = urlObj.searchParams.get('download') === '1';
     return serveLocalBrowseFile(req, res, subPath, extraRoots, { download });
@@ -2633,8 +2874,7 @@ async function handleApi(req, res, urlObj) {
         res.writeHead(302, { Location: `${portStr}/${urlObj.search || ''}` });
         return res.end();
       }
-      const cfg = getConfig();
-      return proxyLocalHttpService(req, res, portStr, restPath, urlObj.search, { selfPort: cfg.port || 8788 });
+      return proxyLocalHttpService(req, res, portStr, restPath, urlObj.search, { selfPort: PORT });
     }
   }
 
@@ -2692,9 +2932,9 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, attachment });
   }
 
-  if ((m = p.match(/^\/api\/uploads\/([^/]+)$/)) && method === 'GET') {
-    const full = resolveUploadPath(decodeURIComponent(m[1]));
-    return serveStaticFile(res, full);
+  if ((m = p.match(/^\/api\/uploads\/([^/]+)$/)) && (method === 'GET' || method === 'HEAD')) {
+    const full = resolveUploadPath(safeDecodeUriSegment(m[1]));
+    return serveStaticFile(req, res, full, { noStore: true, sandboxUnsafe: true });
   }
 
   // --- Workbench ---
@@ -2756,13 +2996,13 @@ const server = http.createServer(async (req, res) => {
     let relPath = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
     relPath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
     const fullPath = path.resolve(PUBLIC_DIR, '.' + relPath);
-    if (!fullPath.startsWith(PUBLIC_DIR)) {
+    if (fullPath !== PUBLIC_DIR && !fullPath.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
     }
     if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-      serveStaticFile(res, fullPath);
+      serveStaticFile(req, res, fullPath);
       return;
     }
 
@@ -2773,7 +3013,7 @@ const server = http.createServer(async (req, res) => {
       res.end('Not Found');
       return;
     }
-    serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
+    serveStaticFile(req, res, path.join(PUBLIC_DIR, 'index.html'));
   } catch (err) {
     if (!res.headersSent) {
       const status = Number(err?.status) || 500;
@@ -2810,6 +3050,7 @@ codexBridge.connect().then(async () => {
   scheduleFtsBackfill(FTS_BACKFILL_INITIAL_DELAY_MS);
 }).catch((err) => {
   console.warn(`[codex-lan] 初始连接 Codex app-server 失败（将在请求时或后台重试）: ${err?.message || err}`);
+  codexBridge._scheduleReconnect?.();
   scheduleFtsBackfill(FTS_BACKFILL_INITIAL_DELAY_MS * 2);
 });
 
@@ -2818,6 +3059,12 @@ async function gracefulShutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n[codex-lan] 收到 ${signal}，正在优雅关闭...`);
+  const hardExitTimer = setTimeout(() => {
+    console.warn('[codex-lan] 优雅关闭超时（3s），强制退出');
+    process.exit(0);
+  }, 3000);
+  if (typeof hardExitTimer.unref === 'function') hardExitTimer.unref();
+
   clearInterval(heartbeatTimer);
   if (ftsBackfillTimer) {
     clearTimeout(ftsBackfillTimer);
@@ -2829,10 +3076,13 @@ async function gracefulShutdown(signal) {
   }
   sseClients.clear();
   try {
+    server.closeIdleConnections?.();
     await new Promise((resolve) => server.close(() => resolve()));
+    server.closeAllConnections?.();
   } catch {}
   try { searchIndex.close(); } catch {}
   try { await codexBridge.shutdown(); } catch {}
+  clearTimeout(hardExitTimer);
   process.exit(0);
 }
 

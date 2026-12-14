@@ -4,6 +4,7 @@ import {
   getConfig,
   recordBtwThreadId,
   removeBtwThreadId,
+  isBtwThreadId,
   loadBtwStore,
   saveBtwStore,
   deleteBtwStore,
@@ -12,6 +13,13 @@ import { extractThreadSearchText } from './search-index.mjs';
 
 const MAX_BTW_ENTRIES = 80;
 const MAX_MAIN_CONTEXT_CHARS = 7500;
+const MAX_DELETED_BTW_IDS = 500;
+
+function makeStatusError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
 
 function extractMainContextSnippet(thread, liveState = null) {
   const parts = [];
@@ -111,7 +119,21 @@ export class BtwManager extends EventEmitter {
     this.activeByBtwThread = new Map();
     // mainThreadId -> { btwId, mainThreadId, btwCodexThreadId, entry }
     this.activeByMainThread = new Map();
+    // Synchronous lock for mainThreadIds currently starting a BTW turn (before first await)
+    this.pendingAskMainThreads = new Set();
+    // Recently deleted btwIds so late _finalizeRun never resurrects deleted entries
+    this.deletedBtwIds = new Set();
     this._bindBridgeEvents();
+  }
+
+  _markDeletedBtwId(btwId) {
+    if (!btwId) return;
+    const id = String(btwId);
+    this.deletedBtwIds.add(id);
+    if (this.deletedBtwIds.size > MAX_DELETED_BTW_IDS) {
+      const oldest = this.deletedBtwIds.values().next().value;
+      if (oldest) this.deletedBtwIds.delete(oldest);
+    }
   }
 
   _emitEvent(payload) {
@@ -232,11 +254,48 @@ export class BtwManager extends EventEmitter {
 
     // Safety guard: hidden read-only BTW threads must never stall on interactive approvals
     this.bridge.on('approval_requested', (entry) => {
-      if (!entry?.threadId || !this.activeByBtwThread.has(entry.threadId)) return;
-      const resp = entry.kind === 'user_input'
-        ? { answers: {} }
-        : { decision: 'decline' };
+      if (!entry?.threadId) return;
+      const isBtw = this.activeByBtwThread.has(entry.threadId)
+        || isBtwThreadId(entry.threadId)
+        || Boolean(this.bridge.isHiddenThread?.(entry.threadId));
+      if (!isBtw) return;
+      let resp;
+      if (entry.kind === 'user_input') {
+        resp = { answers: {} };
+      } else if (entry.kind === 'permissions_approval') {
+        resp = { permissions: {} };
+      } else if (entry.kind === 'mcp_elicitation') {
+        resp = { action: 'decline' };
+      } else {
+        resp = { decision: 'decline' };
+      }
       this.bridge.respondToServerRequest(entry.requestId, resp).catch(() => {});
+    });
+
+    // Fail active BTW runs cleanly when Codex connection drops so activeByMainThread never wedges
+    this.bridge.on('status', (st) => {
+      if (!st || (st.state !== 'disconnected' && st.state !== 'reconnecting' && st.state !== 'error')) {
+        return;
+      }
+      if (this.activeByBtwThread.size === 0) return;
+      const reason = st.lastError || 'Codex 连接已断开，旁路提问已中止';
+      const nowIso = new Date().toISOString();
+      for (const run of [...this.activeByBtwThread.values()]) {
+        run.entry.status = 'error';
+        run.entry.error = reason;
+        run.entry.completedAt = nowIso;
+        this._finalizeRun(run);
+        if (!this.deletedBtwIds.has(run.btwId)) {
+          this._emitEvent({
+            type: 'btw_error',
+            mainThreadId: run.mainThreadId,
+            threadId: run.mainThreadId,
+            btwId: run.btwId,
+            error: run.entry.error,
+            entry: { ...run.entry },
+          });
+        }
+      }
     });
   }
 
@@ -278,6 +337,9 @@ export class BtwManager extends EventEmitter {
     this.activeByBtwThread.delete(run.btwCodexThreadId);
     if (this.activeByMainThread.get(run.mainThreadId)?.btwId === run.btwId) {
       this.activeByMainThread.delete(run.mainThreadId);
+    }
+    if (this.deletedBtwIds.has(run.btwId)) {
+      return;
     }
     this._persistEntry(run.mainThreadId, run.btwCodexThreadId, run.cwd, run.entry);
   }
@@ -348,6 +410,8 @@ export class BtwManager extends EventEmitter {
       sandbox: 'read-only',
       approvalPolicy: 'never',
       developerInstructions,
+      serviceName: 'codex-aw-btw',
+      _hiddenBtw: true,
     });
     const newId = startRes?.thread?.id;
     if (!newId) {
@@ -355,6 +419,7 @@ export class BtwManager extends EventEmitter {
     }
 
     // Immediately register as hidden BEFORE saving or returning so main list stays 100% clean
+    this.bridge.markHiddenThread?.(newId);
     recordBtwThreadId(newId);
     store.btwCodexThreadId = newId;
     store.cwd = resolvedCwd;
@@ -365,22 +430,34 @@ export class BtwManager extends EventEmitter {
 
   async ask(mainThreadId, { question, model = '', effort = '', reasoningEffort = '', cwd = '' } = {}) {
     const mid = String(mainThreadId || '').trim();
-    if (!mid) throw new Error('mainThreadId 不能为空');
+    if (!mid) throw makeStatusError('mainThreadId 不能为空', 400);
     const cleanQ = String(question || '').trim();
-    if (!cleanQ) throw new Error('旁路提问内容不能为空');
+    if (!cleanQ) throw makeStatusError('旁路提问内容不能为空', 400);
 
-    if (this.activeByMainThread.has(mid)) {
-      throw new Error('当前会话已有进行中的旁路提问，请等待完成或先取消');
+    // Synchronous reservation BEFORE any await prevents concurrent double-clicks from spawning 2 hidden threads
+    if (this.activeByMainThread.has(mid) || this.pendingAskMainThreads.has(mid)) {
+      throw makeStatusError('当前会话已有进行中的旁路提问，请等待完成或先取消', 409);
     }
+    this.pendingAskMainThreads.add(mid);
 
-    const cfg = getConfig();
-    const chosenModel = String(model || cfg.defaultModel || '').trim();
-    const chosenEffort = String(effort || reasoningEffort || 'low').trim();
+    let btwCodexThreadId;
+    let resolvedCwd;
+    let chosenModel;
+    let chosenEffort;
+    try {
+      const cfg = getConfig();
+      chosenModel = String(model || cfg.defaultModel || '').trim();
+      chosenEffort = String(effort || reasoningEffort || 'low').trim();
 
-    const { btwCodexThreadId, cwd: resolvedCwd } = await this._ensureBtwCodexThread(mid, {
-      cwd,
-      model: chosenModel,
-    });
+      const ensured = await this._ensureBtwCodexThread(mid, {
+        cwd,
+        model: chosenModel,
+      });
+      btwCodexThreadId = ensured.btwCodexThreadId;
+      resolvedCwd = ensured.cwd;
+    } finally {
+      this.pendingAskMainThreads.delete(mid);
+    }
 
     const btwId = `btw_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const entry = {
@@ -424,7 +501,9 @@ export class BtwManager extends EventEmitter {
       });
       if (turnRes?.turn?.id) {
         entry.turnId = turnRes.turn.id;
-        this._persistEntry(mid, btwCodexThreadId, resolvedCwd, entry);
+        if (!this.deletedBtwIds.has(btwId)) {
+          this._persistEntry(mid, btwCodexThreadId, resolvedCwd, entry);
+        }
       }
       return {
         btwId,
@@ -436,14 +515,16 @@ export class BtwManager extends EventEmitter {
       entry.error = err?.message || '旁路提问启动失败';
       entry.completedAt = new Date().toISOString();
       this._finalizeRun(run);
-      this._emitEvent({
-        type: 'btw_error',
-        mainThreadId: mid,
-        threadId: mid,
-        btwId,
-        error: entry.error,
-        entry: { ...entry },
-      });
+      if (!this.deletedBtwIds.has(btwId)) {
+        this._emitEvent({
+          type: 'btw_error',
+          mainThreadId: mid,
+          threadId: mid,
+          btwId,
+          error: entry.error,
+          entry: { ...entry },
+        });
+      }
       throw err;
     }
   }
@@ -470,9 +551,9 @@ export class BtwManager extends EventEmitter {
     return { ok: true, cancelled: true, btwId: run.btwId };
   }
 
-  merge(mainThreadId, { btwIds = null } = {}) {
+  prepareMerge(mainThreadId, { btwIds = null } = {}) {
     const mid = String(mainThreadId || '').trim();
-    if (!mid) throw new Error('mainThreadId 不能为空');
+    if (!mid) throw makeStatusError('mainThreadId 不能为空', 400);
     const store = this._loadNormalizedStore(mid);
     const idFilter = Array.isArray(btwIds) && btwIds.length > 0
       ? new Set(btwIds.map((x) => String(x)))
@@ -490,11 +571,26 @@ export class BtwManager extends EventEmitter {
     }
 
     if (selected.length === 0) {
-      throw new Error('没有可合并的旁路提问记录');
+      throw makeStatusError('没有可合并的旁路提问记录', 400);
     }
 
     const prompt = formatBtwMergePrompt(selected);
-    const mergedSet = new Set(selected.map((e) => e.btwId));
+    const mergedIds = selected.map((e) => e.btwId);
+    return {
+      prompt,
+      mergedIds,
+      entries: store.entries,
+    };
+  }
+
+  removeMergedEntries(mainThreadId, mergedIds = []) {
+    const mid = String(mainThreadId || '').trim();
+    if (!mid) return [];
+    const mergedSet = new Set((Array.isArray(mergedIds) ? mergedIds : []).map((x) => String(x)));
+    if (mergedSet.size === 0) {
+      return this._loadNormalizedStore(mid).entries;
+    }
+    const store = this._loadNormalizedStore(mid);
     // Auto-clear merged entries while keeping unmerged and actively running entries intact
     store.entries = store.entries.filter((e) => e && (!mergedSet.has(e.btwId) || e.status === 'running'));
     saveBtwStore(mid, store);
@@ -506,38 +602,53 @@ export class BtwManager extends EventEmitter {
       entries: store.entries,
       clearedIds: [...mergedSet],
     });
+    return store.entries;
+  }
 
+  merge(mainThreadId, { btwIds = null, deferClear = false } = {}) {
+    const prepared = this.prepareMerge(mainThreadId, { btwIds });
+    if (deferClear) {
+      return prepared;
+    }
+    const entries = this.removeMergedEntries(mainThreadId, prepared.mergedIds);
     return {
-      prompt,
-      mergedIds: [...mergedSet],
-      entries: store.entries,
+      prompt: prepared.prompt,
+      mergedIds: prepared.mergedIds,
+      entries,
     };
   }
 
   async delete(mainThreadId, btwId = '') {
     const mid = String(mainThreadId || '').trim();
-    if (!mid) throw new Error('mainThreadId 不能为空');
+    if (!mid) throw makeStatusError('mainThreadId 不能为空', 400);
     const store = this._loadNormalizedStore(mid);
 
     if (btwId) {
       const targetId = String(btwId);
+      this._markDeletedBtwId(targetId);
       const active = this.activeByMainThread.get(mid);
       if (active && active.btwId === targetId) {
         await this.cancel(mid).catch(() => {});
       }
-      store.entries = store.entries.filter((e) => e && e.btwId !== targetId);
-      saveBtwStore(mid, store);
+      const freshStore = this._loadNormalizedStore(mid);
+      freshStore.entries = freshStore.entries.filter((e) => e && e.btwId !== targetId);
+      saveBtwStore(mid, freshStore);
       this._emitEvent({
         type: 'btw_updated',
         mainThreadId: mid,
         threadId: mid,
-        entries: store.entries,
+        entries: freshStore.entries,
       });
-      return store.entries;
+      return freshStore.entries;
     }
 
     // Clear entire BTW workbench for this main thread
-    if (this.activeByMainThread.has(mid)) {
+    const active = this.activeByMainThread.get(mid);
+    if (active?.btwId) this._markDeletedBtwId(active.btwId);
+    for (const e of store.entries) {
+      if (e?.btwId) this._markDeletedBtwId(e.btwId);
+    }
+    if (active) {
       await this.cancel(mid).catch(() => {});
     }
     const hiddenId = store.btwCodexThreadId;

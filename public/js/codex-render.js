@@ -3,6 +3,80 @@ import { ico } from './icons.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
 const MIN_VALID_MSG_TS = Date.UTC(2005, 0, 1);
+const MAX_CMD_DISPLAY_CHARS = 65536;
+const MAX_CMD_DISPLAY_LINES = 1000;
+const MAX_DIFF_DISPLAY_LINES = 600;
+const MAX_COPY_STORE_ENTRIES = 500;
+
+function getCopyStore() {
+  if (typeof window === 'undefined') return null;
+  if (!(window.__codexCopyStore instanceof Map)) {
+    window.__codexCopyStore = new Map();
+  }
+  return window.__codexCopyStore;
+}
+
+let copyStoreSeq = 0;
+
+export function registerCopyPayload(text) {
+  const str = String(text ?? '');
+  const store = getCopyStore();
+  if (!store) return '';
+  if (store.size >= MAX_COPY_STORE_ENTRIES) {
+    const oldestKey = store.keys().next().value;
+    if (oldestKey !== undefined) store.delete(oldestKey);
+  }
+  const key = `ck_${++copyStoreSeq}`;
+  store.set(key, str);
+  return key;
+}
+
+export function getCopyPayload(key) {
+  const store = getCopyStore();
+  if (!store || !key) return '';
+  return store.get(String(key)) ?? '';
+}
+
+export function clearCopyStore() {
+  const store = getCopyStore();
+  if (store) store.clear();
+}
+
+function copyAttr(text) {
+  const key = registerCopyPayload(text);
+  return key ? `data-copy-key="${escapeHtml(key)}"` : `data-text="${escapeHtml(String(text || '').slice(0, 2000))}"`;
+}
+
+export function truncateTerminalOutput(rawOutput) {
+  const full = String(rawOutput ?? '');
+  if (!full) {
+    return { display: '', truncated: false, totalLines: 0, totalChars: 0 };
+  }
+  let slice = full;
+  let truncated = false;
+  if (slice.length > MAX_CMD_DISPLAY_CHARS) {
+    slice = slice.slice(slice.length - MAX_CMD_DISPLAY_CHARS);
+    const firstNl = slice.indexOf('\n');
+    if (firstNl >= 0 && firstNl < 200) slice = slice.slice(firstNl + 1);
+    truncated = true;
+  }
+  const lines = slice.split('\n');
+  let totalLines = lines.length;
+  if (lines.length > MAX_CMD_DISPLAY_LINES) {
+    slice = lines.slice(lines.length - MAX_CMD_DISPLAY_LINES).join('\n');
+    truncated = true;
+  }
+  if (truncated) {
+    totalLines = full.split('\n').length;
+  }
+  return { display: slice, truncated, totalLines, totalChars: full.length };
+}
+
+const HIGH_RISK_CMD_RE = /(?:^|[\s;&|`(])(?:rm\s+-[a-zA-Z]*r[a-zA-Z]*f|rm\s+-[a-zA-Z]*f[a-zA-Z]*r|rm\s+-rf\b|git\s+push\s+[^\n]*--force|git\s+push\s+[^\n]*-f\b|git\s+reset\s+--hard|sudo\b|chmod\b|chown\b|curl\b[^\n|]*\|\s*(?:ba|z|da)?sh\b|wget\b[^\n|]*\|\s*(?:ba|z|da)?sh\b|dd\s+if=|mkfs\b|diskutil\s+erase)/i;
+
+export function isHighRiskCommand(cmdStr) {
+  return HIGH_RISK_CMD_RE.test(String(cmdStr || ''));
+}
 
 export function normalizeTimestampMs(isoOrMs) {
   if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return 0;
@@ -115,24 +189,52 @@ export function parseDiffStats(diffText) {
   return { added, removed, lineCount: lines.length };
 }
 
-export function renderDiffLinesHtml(diffText) {
-  const lines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
-  return lines.map((line) => {
+export function renderDiffLinesHtml(diffText, opts = {}) {
+  const {
+    maxLines = MAX_DIFF_DISPLAY_LINES,
+    expanded = false,
+    diffKey = '',
+  } = opts || {};
+  const allLines = String(diffText || '').replace(/\r\n/g, '\n').split('\n');
+  const shouldCap = !expanded && maxLines > 0 && allLines.length > maxLines;
+  const visibleLines = shouldCap ? allLines.slice(0, maxLines) : allLines;
+
+  let oldLn = null;
+  let newLn = null;
+  const rendered = visibleLines.map((line) => {
     const safe = escapeHtml(line);
     if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) {
-      return `<span class="diff-line meta">${safe}</span>`;
+      oldLn = null;
+      newLn = null;
+      return `<span class="diff-line meta"><span class="diff-ln old"></span><span class="diff-ln new"></span><span class="diff-code">${safe}</span></span>`;
     }
     if (line.startsWith('@@')) {
-      return `<span class="diff-line hunk">${safe}</span>`;
+      const m = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+      if (m) {
+        oldLn = Number.parseInt(m[1], 10);
+        newLn = Number.parseInt(m[2], 10);
+      }
+      return `<span class="diff-line hunk"><span class="diff-ln old">..</span><span class="diff-ln new">..</span><span class="diff-code">${safe}</span></span>`;
     }
     if (line.startsWith('+')) {
-      return `<span class="diff-line add">${safe}</span>`;
+      const nText = newLn !== null ? String(newLn++) : '';
+      return `<span class="diff-line add"><span class="diff-ln old"></span><span class="diff-ln new">${nText}</span><span class="diff-code">${safe}</span></span>`;
     }
     if (line.startsWith('-')) {
-      return `<span class="diff-line del">${safe}</span>`;
+      const oText = oldLn !== null ? String(oldLn++) : '';
+      return `<span class="diff-line del"><span class="diff-ln old">${oText}</span><span class="diff-ln new"></span><span class="diff-code">${safe}</span></span>`;
     }
-    return `<span class="diff-line">${safe || ' '}</span>`;
+    const oText = oldLn !== null ? String(oldLn++) : '';
+    const nText = newLn !== null ? String(newLn++) : '';
+    return `<span class="diff-line"><span class="diff-ln old">${oText}</span><span class="diff-ln new">${nText}</span><span class="diff-code">${safe || ' '}</span></span>`;
   }).join('');
+
+  if (shouldCap) {
+    const remain = allLines.length - maxLines;
+    const keyAttr = diffKey ? ` data-diff-key="${escapeHtml(diffKey)}"` : '';
+    return `${rendered}<div class="diff-trunc-bar"><span>已显示前 ${maxLines} 行（共 ${allLines.length} 行）</span>${diffKey ? `<button type="button" class="btn btn-ghost btn-xs diff-expand-btn" data-action="expand-full-diff"${keyAttr}>展开完整 Diff（+${remain} 行）</button>` : ''}</div>`;
+  }
+  return rendered;
 }
 
 export function splitUnifiedDiffByFile(diffText) {
@@ -179,8 +281,14 @@ export function normalizeRateLimitWindows(rateLimits) {
     });
   };
 
-  if (rl.primary) pushWin(rl.primary.windowDurationMins >= 1440 ? '每周额度 (7d)' : '短期额度 (5h)', rl.primary);
-  if (rl.secondary) pushWin(rl.secondary.windowDurationMins >= 1440 ? '每周额度 (7d)' : '次级窗口', rl.secondary);
+  if (rl.primary) {
+    const pDur = Number(rl.primary.windowDurationMins ?? rl.primary.window_duration_mins ?? 0);
+    pushWin(pDur >= 1440 ? '每周额度 (7d)' : '短期额度 (5h)', rl.primary);
+  }
+  if (rl.secondary) {
+    const sDur = Number(rl.secondary.windowDurationMins ?? rl.secondary.window_duration_mins ?? 0);
+    pushWin(sDur >= 1440 ? '每周额度 (7d)' : '次级窗口', rl.secondary);
+  }
   if (Array.isArray(rl.windows)) {
     rl.windows.forEach((w, idx) => pushWin(w.label || w.name || `窗口 ${idx + 1}`, w));
   }
@@ -287,12 +395,18 @@ export function renderRateLimitPopoverHtml(rateLimits, tokenUsage) {
 }
 
 // --- Approval & User-Input Action Cards ---
-export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitleLookup) {
+export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitleLookup, opts = {}) {
   if (!Array.isArray(approvals) || !approvals.length) return '';
+  const questionDrafts = opts?.questionDrafts instanceof Map ? opts.questionDrafts : new Map();
+  const inFlightApprovals = opts?.inFlightApprovals instanceof Set ? opts.inFlightApprovals : new Set();
+
   return approvals.map((req) => {
-    const rid = escapeHtml(String(req.requestId));
+    const rawId = String(req.requestId);
+    const rid = escapeHtml(rawId);
     const kind = req.kind || 'approval';
     const params = req.params || {};
+    const isSubmitting = inFlightApprovals.has(rawId);
+    const disAttr = isSubmitting ? ' disabled aria-disabled="true"' : '';
     const isOtherThread = req.threadId && currentThreadId && req.threadId !== currentThreadId;
     const threadBadge = isOtherThread
       ? `<button type="button" class="btn btn-ghost btn-xs" data-action="jump-thread" data-thread-id="${escapeHtml(req.threadId)}">切换到线程：${escapeHtml(threadTitleLookup(req.threadId))}</button>`
@@ -300,20 +414,26 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
 
     if (kind === 'user_input') {
       const questions = Array.isArray(params.questions) ? params.questions : [];
+      const reqDraft = questionDrafts.get(rawId) || {};
       const qHtml = questions.map((q, qIdx) => {
-        const qId = escapeHtml(q.id || `q_${qIdx}`);
+        const rawQId = String(q.id || `q_${qIdx}`);
+        const qId = escapeHtml(rawQId);
+        const qEntry = reqDraft[rawQId];
+        const selectedSet = qEntry instanceof Set ? qEntry : (qEntry?.selected instanceof Set ? qEntry.selected : new Set());
+        const savedText = typeof qEntry?.text === 'string' ? qEntry.text : '';
         const header = q.header ? `<span class="pill-badge">${escapeHtml(q.header)}</span> ` : '';
-        const opts = Array.isArray(q.options) ? q.options : [];
-        const optHtml = opts.length
-          ? `<div class="question-opts-grid">${opts.map((opt) => {
+        const optsList = Array.isArray(q.options) ? q.options : [];
+        const optHtml = optsList.length
+          ? `<div class="question-opts-grid">${optsList.map((opt) => {
               const lbl = typeof opt === 'string' ? opt : (opt.label || opt.value || '');
               const desc = typeof opt === 'object' && opt.description ? ` — ${opt.description}` : '';
-              return `<button type="button" class="question-opt-btn" data-action="select-q-opt" data-req-id="${rid}" data-q-id="${qId}" data-opt-val="${escapeHtml(lbl)}"><span>${escapeHtml(lbl)}</span>${desc ? `<span class="muted">${escapeHtml(desc)}</span>` : ''}</button>`;
+              const isSel = selectedSet.has(lbl);
+              return `<button type="button" class="question-opt-btn${isSel ? ' selected' : ''}" data-action="select-q-opt" data-req-id="${rid}" data-q-id="${qId}" data-opt-val="${escapeHtml(lbl)}"${disAttr}><span>${escapeHtml(lbl)}</span>${desc ? `<span class="muted">${escapeHtml(desc)}</span>` : ''}</button>`;
             }).join('')}</div>`
           : '';
-        const showInput = !opts.length || q.isOther !== false;
+        const showInput = !optsList.length || q.isOther !== false;
         const inputHtml = showInput
-          ? `<input type="${q.isSecret ? 'password' : 'text'}" class="question-free-input" data-q-input="${rid}::${qId}" placeholder="${opts.length ? '或输入自定义回答...' : '请输入回答...'}" />`
+          ? `<input type="${q.isSecret ? 'password' : 'text'}" class="question-free-input" data-q-input="${rid}::${qId}" data-req-id="${rid}" data-q-id="${qId}" value="${escapeHtml(savedText)}" placeholder="${optsList.length ? '或输入自定义回答...' : '请输入回答...'}"${disAttr} />`
           : '';
         return `
           <div class="question-group" data-q-group="${qId}">
@@ -325,15 +445,15 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
       }).join('');
 
       return `
-        <div class="approval-card is-question" data-approval-id="${rid}" data-approval-kind="user_input">
+        <div class="approval-card is-question${isSubmitting ? ' is-submitting' : ''}" data-approval-id="${rid}" data-approval-kind="user_input">
           <div class="approval-card-head">
             <div class="approval-card-title">${ico('helpCircle', 'ico-sm')} <span>Codex 需要你的回答</span> <span class="approval-type-badge">交互提问</span></div>
             ${threadBadge}
           </div>
           ${qHtml}
           <div class="approval-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-action="submit-user-input" data-req-id="${rid}">${ico('send', 'ico-xs')} 提交回答</button>
-            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="cancel">${ico('close', 'ico-xs')} 取消</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="submit-user-input" data-req-id="${rid}"${disAttr}>${ico('send', 'ico-xs')} ${isSubmitting ? '提交中...' : '提交回答'}</button>
+            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="cancel"${disAttr}>${ico('close', 'ico-xs')} 取消</button>
           </div>
         </div>
       `;
@@ -343,21 +463,27 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
       const cmdStr = Array.isArray(params.command)
         ? params.command.join(' ')
         : String(params.command || params.parsedCmd || req.summary || '');
+      const highRisk = isHighRiskCommand(cmdStr);
       const cwd = params.cwd ? `<span>cwd: ${escapeHtml(params.cwd)}</span>` : '';
       const reason = params.reason ? `<div class="approval-reason">${escapeHtml(params.reason)}</div>` : '';
       return `
-        <div class="approval-card" data-approval-id="${rid}" data-approval-kind="command_approval">
+        <div class="approval-card${highRisk ? ' is-danger' : ''}${isSubmitting ? ' is-submitting' : ''}" data-approval-id="${rid}" data-approval-kind="command_approval">
           <div class="approval-card-head">
-            <div class="approval-card-title">${ico('terminal', 'ico-sm')} <span>请求执行终端命令</span> <span class="approval-type-badge">命令审批</span></div>
+            <div class="approval-card-title">
+              ${ico(highRisk ? 'shieldAlert' : 'terminal', 'ico-sm')}
+              <span>请求执行终端命令</span>
+              <span class="approval-type-badge">命令审批</span>
+              ${highRisk ? `<span class="danger-pill-tag">${ico('alertTriangle', 'ico-xs')} 高危命令风险</span>` : ''}
+            </div>
             ${threadBadge}
           </div>
           ${reason}
           <pre class="approval-cmd-pre">${escapeHtml(cmdStr || '(未提供命令详情)')}</pre>
           ${cwd ? `<div class="approval-meta-line">${cwd}</div>` : ''}
           <div class="approval-actions">
-            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept">${ico('check', 'ico-xs')} 批准本次</button>
-            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession">${ico('shieldCheck', 'ico-xs')} 本会话允许</button>
-            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline">${ico('close', 'ico-xs')} 拒绝</button>
+            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept"${disAttr}>${ico('check', 'ico-xs')} ${isSubmitting ? '提交中...' : '批准本次'}</button>
+            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession"${disAttr}>${ico('shieldCheck', 'ico-xs')} 本会话允许</button>
+            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline"${disAttr}>${ico('close', 'ico-xs')} 拒绝</button>
           </div>
         </div>
       `;
@@ -366,18 +492,54 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
     if (kind === 'file_approval') {
       const reason = params.reason || req.summary || 'Codex 请求写入或修改工作区文件';
       const grantRoot = params.grantRoot ? `<span>范围: ${escapeHtml(params.grantRoot)}</span>` : '';
+      const filePaths = [];
+      if (Array.isArray(params.files)) {
+        for (const f of params.files) {
+          const p = typeof f === 'string' ? f : (f?.path || f?.filePath || '');
+          if (p) filePaths.push(p);
+        }
+      }
+      if (Array.isArray(params.changes)) {
+        for (const c of params.changes) {
+          const p = typeof c === 'string' ? c : (c?.path || c?.filePath || '');
+          if (p && !filePaths.includes(p)) filePaths.push(p);
+        }
+      }
+      if (params.filePath && !filePaths.includes(params.filePath)) filePaths.push(params.filePath);
+      if (params.path && !filePaths.includes(params.path)) filePaths.push(params.path);
+
+      let inlineDiff = String(params.diff || params.patch || '');
+      if (!inlineDiff && Array.isArray(params.changes)) {
+        const parts = params.changes
+          .filter((c) => c && typeof c === 'object' && (c.diff || c.patch))
+          .map((c) => {
+            const d = String(c.diff || c.patch);
+            return d.includes('+++') ? d : `--- a/${c.path || 'file'}\n+++ b/${c.path || 'file'}\n${d}`;
+          });
+        if (parts.length) inlineDiff = parts.join('\n');
+      }
+
+      const filesHtml = filePaths.length
+        ? `<div class="approval-file-list">${filePaths.slice(0, 12).map((fp) => `<span class="att-chip">${ico('fileDiff', 'ico-xs')}<span class="codex-card-mono">${escapeHtml(fp)}</span></span>`).join('')}${filePaths.length > 12 ? `<span class="pill-badge">+${filePaths.length - 12} 文件</span>` : ''}</div>`
+        : '';
+      const diffPreviewHtml = inlineDiff
+        ? `<pre class="codex-diff-pre approval-diff-preview">${renderDiffLinesHtml(inlineDiff, { maxLines: 120 })}</pre>`
+        : '';
+
       return `
-        <div class="approval-card" data-approval-id="${rid}" data-approval-kind="file_approval">
+        <div class="approval-card${isSubmitting ? ' is-submitting' : ''}" data-approval-id="${rid}" data-approval-kind="file_approval">
           <div class="approval-card-head">
             <div class="approval-card-title">${ico('fileDiff', 'ico-sm')} <span>请求修改文件</span> <span class="approval-type-badge">文件写入审批</span></div>
             ${threadBadge}
           </div>
           <div class="approval-reason">${escapeHtml(reason)}</div>
           ${grantRoot ? `<div class="approval-meta-line">${grantRoot}</div>` : ''}
+          ${filesHtml}
+          ${diffPreviewHtml}
           <div class="approval-actions">
-            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept">${ico('check', 'ico-xs')} 批准写入</button>
-            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession">${ico('shieldCheck', 'ico-xs')} 本会话允许</button>
-            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline">${ico('close', 'ico-xs')} 拒绝</button>
+            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept"${disAttr}>${ico('check', 'ico-xs')} ${isSubmitting ? '提交中...' : '批准写入'}</button>
+            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession"${disAttr}>${ico('shieldCheck', 'ico-xs')} 本会话允许</button>
+            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline"${disAttr}>${ico('close', 'ico-xs')} 拒绝</button>
           </div>
         </div>
       `;
@@ -386,7 +548,7 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
     if (kind === 'permissions_approval') {
       const perms = params.permissions ? JSON.stringify(params.permissions, null, 2) : '';
       return `
-        <div class="approval-card is-danger" data-approval-id="${rid}" data-approval-kind="permissions_approval">
+        <div class="approval-card is-danger${isSubmitting ? ' is-submitting' : ''}" data-approval-id="${rid}" data-approval-kind="permissions_approval">
           <div class="approval-card-head">
             <div class="approval-card-title">${ico('shieldAlert', 'ico-sm')} <span>请求扩展沙盒权限</span> <span class="danger-pill-tag">高权限请求</span></div>
             ${threadBadge}
@@ -394,9 +556,9 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
           <div class="approval-reason">${escapeHtml(params.reason || req.summary || 'Codex 请求额外的系统/网络/目录权限')}</div>
           ${perms ? `<pre class="approval-cmd-pre">${escapeHtml(perms)}</pre>` : ''}
           <div class="approval-actions">
-            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept">${ico('check', 'ico-xs')} 仅本轮授权</button>
-            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession">${ico('shieldCheck', 'ico-xs')} 本会话授权</button>
-            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline">${ico('close', 'ico-xs')} 拒绝</button>
+            <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept"${disAttr}>${ico('check', 'ico-xs')} ${isSubmitting ? '提交中...' : '仅本轮授权'}</button>
+            <button type="button" class="btn btn-sm approval-btn-session" data-action="respond-approval" data-req-id="${rid}" data-decision="acceptForSession"${disAttr}>${ico('shieldCheck', 'ico-xs')} 本会话授权</button>
+            <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline"${disAttr}>${ico('close', 'ico-xs')} 拒绝</button>
           </div>
         </div>
       `;
@@ -404,15 +566,15 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
 
     // Generic / MCP elicitation approval
     return `
-      <div class="approval-card" data-approval-id="${rid}" data-approval-kind="${escapeHtml(kind)}">
+      <div class="approval-card${isSubmitting ? ' is-submitting' : ''}" data-approval-id="${rid}" data-approval-kind="${escapeHtml(kind)}">
         <div class="approval-card-head">
           <div class="approval-card-title">${ico('plug', 'ico-sm')} <span>工具确认请求</span> <span class="approval-type-badge">${escapeHtml(kind)}</span></div>
           ${threadBadge}
         </div>
         <div class="approval-reason">${escapeHtml(params.message || req.summary || '请确认是否允许继续执行')}</div>
         <div class="approval-actions">
-          <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept">${ico('check', 'ico-xs')} 同意</button>
-          <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline">${ico('close', 'ico-xs')} 拒绝</button>
+          <button type="button" class="btn btn-sm approval-btn-approve" data-action="respond-approval" data-req-id="${rid}" data-decision="accept"${disAttr}>${ico('check', 'ico-xs')} ${isSubmitting ? '提交中...' : '同意'}</button>
+          <button type="button" class="btn btn-sm approval-btn-deny" data-action="respond-approval" data-req-id="${rid}" data-decision="decline"${disAttr}>${ico('close', 'ico-xs')} 拒绝</button>
         </div>
       </div>
     `;
@@ -485,44 +647,54 @@ function isProcessItemErrored(item) {
   if (item.status === 'failed' || item.status === 'error') return true;
   if (item.error) return true;
   const exitCode = item.exitCode ?? item.raw?.exitCode;
-  if (item.type === 'commandExecution' && exitCode !== undefined && exitCode !== null && Number(exitCode) > 0) {
+  if (item.type === 'commandExecution' && exitCode !== undefined && exitCode !== null && Number(exitCode) !== 0) {
     return true;
   }
   return false;
 }
 
-function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) {
+function sanitizeImageSrc(rawSrc) {
+  const src = String(rawSrc || '').trim();
+  if (!src) return '';
+  if (/^https?:\/\//i.test(src) || /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,/i.test(src) || src.startsWith('api/')) {
+    return src;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src)) {
+    return '';
+  }
+  return `api/workspace/file?raw=1&path=${encodeURIComponent(src)}`;
+}
+
+export function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null, opts = {}) {
   if (!item || typeof item !== 'object') return '';
   const type = item.type || 'unknown';
-  const itemId = String(item.id || `${type}_${Math.random().toString(36).slice(2, 7)}`);
+  const fallbackId = opts.fallbackId || `${type}_0`;
+  const itemId = String(item.id || fallbackId);
+  const expandedDiffs = opts.expandedDiffs instanceof Set ? opts.expandedDiffs : new Set();
   const isRunning = isProcessItemRunning(item);
   const timeChipHtml = renderTimeChipHtml(timeInfo);
 
   // User message
   if (type === 'userMessage') {
     const { text, images, files } = extractUserItemContent(item);
-    const imgHtml = images.length
-      ? `<div class="msg-attachments">${images.map((src) => {
-          const url = src.startsWith('http') || src.startsWith('data:') || src.startsWith('api/')
-            ? src
-            : `api/workspace/file?raw=1&path=${encodeURIComponent(src)}`;
-          return `<img class="msg-thumb" src="${escapeHtml(url)}" alt="附件图片" data-action="lightbox" data-src="${escapeHtml(url)}" />`;
-        }).join('')}</div>`
+    const safeImgs = images.map(sanitizeImageSrc).filter(Boolean);
+    const imgHtml = safeImgs.length
+      ? `<div class="msg-attachments">${safeImgs.map((url) => `<img class="msg-thumb" src="${escapeHtml(url)}" alt="附件图片" data-action="lightbox" data-src="${escapeHtml(url)}" />`).join('')}</div>`
       : '';
     const fileHtml = files.length
       ? `<div class="msg-attachments">${files.map((f) => `<span class="att-chip">${ico('fileText', 'ico-xs')}<span>${escapeHtml(f.split('/').pop() || f)}</span></span>`).join('')}</div>`
       : '';
     return `
-      <div class="msg-user-wrap" data-item-id="${escapeHtml(itemId)}">
+      <div class="msg-user-wrap${item._optimistic ? ' msg-optimistic' : ''}" data-item-id="${escapeHtml(itemId)}">
         <div class="msg-bubble msg-user">
           ${imgHtml}
           ${fileHtml}
           <div class="msg-user-text">${escapeHtml(text)}</div>
         </div>
         <div class="msg-actions msg-actions-user">
-          ${timeChipHtml}
-          <button type="button" class="msg-act-btn" data-action="copy-text" data-text="${escapeHtml(text)}" title="复制消息">${ico('copy', 'ico-xs')}</button>
-          <button type="button" class="msg-act-btn" data-action="quote-text" data-text="${escapeHtml(text)}" title="引用到输入框">${ico('quote', 'ico-xs')}</button>
+          ${item._optimistic ? '<span class="msg-sending-tag">发送中...</span>' : timeChipHtml}
+          <button type="button" class="msg-act-btn" data-action="copy-text" ${copyAttr(text)} title="复制消息">${ico('copy', 'ico-xs')}</button>
+          <button type="button" class="msg-act-btn" data-action="quote-text" ${copyAttr(text)} title="引用到输入框">${ico('quote', 'ico-xs')}</button>
         </div>
       </div>
     `;
@@ -542,8 +714,8 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
         ${hasActions ? `
           <div class="msg-actions">
             ${!isRunning && text.trim() ? `
-              <button type="button" class="msg-act-btn" data-action="copy-text" data-text="${escapeHtml(text)}" title="复制回复">${ico('copy', 'ico-xs')}<span>复制</span></button>
-              <button type="button" class="msg-act-btn" data-action="quote-text" data-text="${escapeHtml(text.slice(0, 600))}" title="引用">${ico('quote', 'ico-xs')}</button>
+              <button type="button" class="msg-act-btn" data-action="copy-text" ${copyAttr(text)} title="复制回复">${ico('copy', 'ico-xs')}<span>复制</span></button>
+              <button type="button" class="msg-act-btn" data-action="quote-text" ${copyAttr(text.slice(0, 600))} title="引用">${ico('quote', 'ico-xs')}</button>
             ` : ''}
             ${timeChipHtml}
           </div>
@@ -586,13 +758,15 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
     const output = String(item.aggregatedOutput ?? item.commandOutput ?? item.raw?.aggregatedOutput ?? '');
     const exitCode = item.exitCode ?? item.raw?.exitCode;
     const durMs = item.durationMs ?? item.raw?.durationMs;
-    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || Number(exitCode) > 0));
+    const hasNonZeroExit = exitCode !== undefined && exitCode !== null && Number(exitCode) !== 0;
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || hasNonZeroExit));
     const statusBadge = isRunning
       ? '<span class="codex-exit-pill running">运行中</span>'
-      : (exitCode === 0 || exitCode === undefined
-          ? `<span class="codex-exit-pill ok">exit ${exitCode ?? 0}</span>`
-          : `<span class="codex-exit-pill fail">exit ${exitCode}</span>`);
+      : (exitCode === 0 || exitCode === undefined || exitCode === null
+          ? `<span class="codex-exit-pill ok">exit ${escapeHtml(String(exitCode ?? 0))}</span>`
+          : `<span class="codex-exit-pill fail">exit ${escapeHtml(String(exitCode))}</span>`);
     const durStr = Number.isFinite(durMs) ? `${(durMs / 1000).toFixed(1)}s` : '';
+    const trunc = truncateTerminalOutput(output);
     return `
       <div class="codex-card codex-cmd-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
         <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
@@ -603,10 +777,10 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
         </button>
         <div class="codex-card-body" style="padding:0;">
           <div class="codex-cmd-meta">
-            <span>${cwd ? `cwd: ${escapeHtml(cwd)}` : 'shell'}${durStr ? ` · ${durStr}` : ''}</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(output || cmd)}">${ico('copy', 'ico-xs')} 复制</button>
+            <span>${cwd ? `cwd: ${escapeHtml(cwd)}` : 'shell'}${durStr ? ` · ${durStr}` : ''}${trunc.truncated ? ` <span class="pill-badge">已截断较早输出 (${trunc.totalLines} 行)</span>` : ''}</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${copyAttr(output || cmd)}>${ico('copy', 'ico-xs')} ${trunc.truncated ? '复制完整输出' : '复制'}</button>
           </div>
-          <pre class="codex-cmd-terminal">${escapeHtml(output || (isRunning ? '正在等待命令输出...' : '(无标准输出)'))}</pre>
+          <pre class="codex-cmd-terminal">${escapeHtml(trunc.display || (isRunning ? '正在等待命令输出...' : '(无标准输出)'))}</pre>
         </div>
       </div>
     `;
@@ -626,6 +800,8 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
       ? (changes[0].path || '文件修改')
       : (changes.length > 1 ? `修改 ${changes.length} 个文件` : '文件补丁变更');
     const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || stats.lineCount <= 40));
+    const diffKey = `diff_${itemId}`;
+    const isDiffExpanded = expandedDiffs.has(diffKey);
     return `
       <div class="codex-card codex-diff-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
         <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
@@ -636,7 +812,16 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
         </button>
         <div class="codex-card-body" style="padding:0;">
           ${patchText
-            ? `<pre class="codex-diff-pre">${renderDiffLinesHtml(patchText)}</pre>`
+            ? `
+              <div class="codex-cmd-meta diff-toolbar">
+                <span>${stats.lineCount} 行变更</span>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap" aria-pressed="false">自动换行</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${copyAttr(patchText)}>${ico('copy', 'ico-xs')} 复制</button>
+                </div>
+              </div>
+              <pre class="codex-diff-pre">${renderDiffLinesHtml(patchText, { expanded: isDiffExpanded, diffKey })}</pre>
+            `
             : `<div class="codex-card-body">${escapeHtml(item.status || '已应用文件变更')}</div>`}
         </div>
       </div>
@@ -681,7 +866,7 @@ function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) 
           <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
           ${ico(iconName, 'ico-sm')}
           <span class="codex-card-title">${escapeHtml(titleMap[type] || type)}</span>
-          <span class="pill-badge">${isRunning ? '执行中' : (item.status || '完成')}</span>
+          <span class="pill-badge">${isRunning ? '执行中' : escapeHtml(String(item.status || '完成'))}</span>
         </button>
         ${detail ? `<div class="codex-card-body" style="padding:0;"><pre class="codex-cmd-terminal">${escapeHtml(detail.slice(0, 4000))}</pre></div>` : ''}
       </div>
@@ -811,9 +996,11 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
   const {
     collapseAll = false,
     expandedMap = new Map(),
+    expandedDiffs = new Set(),
     threadTitleLookup = null,
     visibleTurnLimit = 24,
     activeTurnId = '',
+    optimisticUserTurn = null,
   } = opts;
   const turns = Array.isArray(threadDetail?.turns) ? threadDetail.turns : [];
   const renderedIds = new Set();
@@ -848,12 +1035,16 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
       pendingGroup = [];
     };
 
-    for (const item of rawList) {
+    for (let itemIdx = 0; itemIdx < rawList.length; itemIdx++) {
+      const item = rawList[itemIdx];
       const type = item?.type || 'unknown';
       const isMsg = !isProcessItemType(type);
       const rawTs = isMsg ? resolveItemTimestamp(item, turnObj) : null;
       const tInfo = rawTs ? formatMsgTime(rawTs) : null;
-      const html = renderSingleCodexItem(item, collapseAll, expandedMap, tInfo);
+      const html = renderSingleCodexItem(item, collapseAll, expandedMap, tInfo, {
+        fallbackId: `${turnKey}_${type}_${itemIdx}`,
+        expandedDiffs,
+      });
       if (!html) continue;
 
       if (isMsg) {
@@ -929,11 +1120,39 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
     }
   }
 
+  if (optimisticUserTurn && optimisticUserTurn.threadId === threadDetail?.id) {
+    const optContent = [];
+    if (optimisticUserTurn.text) optContent.push({ type: 'text', text: optimisticUserTurn.text });
+    for (const att of optimisticUserTurn.attachments || []) {
+      if (att?.kind === 'image' && (att.previewUrl || att.path)) {
+        optContent.push({ type: 'image', url: att.previewUrl || att.path });
+      } else if (att?.name || att?.path) {
+        optContent.push({ type: 'mention', name: att.name || att.path, path: att.path || att.name });
+      }
+    }
+    const optHtml = renderSingleCodexItem(
+      {
+        id: 'optimistic_user_msg',
+        type: 'userMessage',
+        content: optContent,
+        text: optimisticUserTurn.text || '',
+        _optimistic: true,
+      },
+      collapseAll,
+      expandedMap,
+      null,
+      { fallbackId: 'optimistic_user_msg', expandedDiffs },
+    );
+    if (optHtml) {
+      blocks.push(`<div class="codex-turn-block is-streaming">${optHtml}</div>`);
+    }
+  }
+
   return blocks.join('');
 }
 
 // --- Real-Time Read-Only Git Changes Section ---
-export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, gitError = '', expandedFiles = new Set(), fileDiffCache = new Map(), cwd = '' } = {}) {
+export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, gitError = '', expandedFiles = new Set(), fileDiffCache = new Map(), expandedDiffs = new Set(), cwd = '' } = {}) {
   const statusBadge = (st) => {
     const code = String(st || 'M').trim().toUpperCase();
     const cls = code === '?' ? 'Q' : (['M', 'A', 'D', 'R'].includes(code) ? code : 'M');
@@ -952,12 +1171,12 @@ export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, git
   } else if (gitStatus) {
     const files = Array.isArray(gitStatus.files) ? gitStatus.files : [];
     const aheadBehind = [];
-    if (gitStatus.ahead > 0) aheadBehind.push(`↑${gitStatus.ahead}`);
-    if (gitStatus.behind > 0) aheadBehind.push(`↓${gitStatus.behind}`);
+    if (gitStatus.ahead > 0) aheadBehind.push(`领先 ${gitStatus.ahead}`);
+    if (gitStatus.behind > 0) aheadBehind.push(`落后 ${gitStatus.behind}`);
     const branchBar = `
       <div class="git-meta-bar">
         <span class="pill-badge desktop">${ico('gitBranch', 'ico-xs')}<span>${escapeHtml(gitStatus.branch || 'HEAD')}</span></span>
-        ${aheadBehind.length ? `<span class="pill-badge">${escapeHtml(aheadBehind.join(' '))}</span>` : ''}
+        ${aheadBehind.length ? `<span class="pill-badge">${escapeHtml(aheadBehind.join(' / '))}</span>` : ''}
         <span class="pill-badge ${gitStatus.clean ? 'live' : 'confirm'}">${gitStatus.clean ? '工作区干净' : `${files.length} 个未提交变更`}</span>
         ${!gitStatus.clean ? `<span class="codex-diff-stats" style="margin-left:auto;"><span class="diff-stat-add">+${Number(gitStatus.totalAdded || 0)}</span><span class="diff-stat-del">-${Number(gitStatus.totalRemoved || 0)}</span></span>` : ''}
       </div>
@@ -976,6 +1195,7 @@ export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, git
         const fp = String(f.path || '');
         const isOpen = expandedFiles.has(fp);
         const cached = fileDiffCache.get(fp);
+        const diffKey = `git_diff_${fp}`;
         const diffBody = isOpen
           ? (cached === 'loading'
               ? '<div class="empty-hint" style="padding:10px 12px;">正在读取文件 Diff...</div>'
@@ -984,11 +1204,12 @@ export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, git
                     <div class="git-file-diff-toolbar">
                       <span class="git-file-diff-note">${cached.truncated ? '已截断显示（前 120KB）' : '只读统一 Diff'}</span>
                       <div style="display:flex;gap:4px;">
-                        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(cached.diff)}">${ico('copy', 'ico-xs')} 复制</button>
+                        <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap" aria-pressed="false">自动换行</button>
+                        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${copyAttr(cached.diff)}>${ico('copy', 'ico-xs')} 复制</button>
                         <button type="button" class="btn btn-ghost btn-xs" data-action="git-diff-modal" data-file="${escapeHtml(fp)}">${ico('external', 'ico-xs')} 放大</button>
                       </div>
                     </div>
-                    <pre class="codex-diff-pre">${renderDiffLinesHtml(cached.diff)}</pre>
+                    <pre class="codex-diff-pre">${renderDiffLinesHtml(cached.diff, { expanded: expandedDiffs.has(diffKey), diffKey })}</pre>
                   `
                   : '<div class="empty-hint" style="padding:10px 12px;">暂无可展示的文本差异（可能是二进制或空变更）</div>'))
           : '';
@@ -1025,8 +1246,8 @@ export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, git
 }
 
 // --- Right Drawer: Inspector Tab (Git Changes + Connection + Rate Limits + Token Usage + Diff + Plan) ---
-export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, liveDiff, livePlan, liveTokenUsage, gitState }) {
-  const gitHtml = renderGitChangesSectionHtml(gitState || {});
+export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, liveDiff, livePlan, liveTokenUsage, gitState, expandedMap = new Map(), expandedDiffs = new Set() }) {
+  const gitHtml = renderGitChangesSectionHtml({ ...(gitState || {}), expandedDiffs });
   const mode = codexStatus?.mode;
   const state = codexStatus?.state || 'disconnected';
   const modeTitle = state === 'connected'
@@ -1081,21 +1302,33 @@ export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, 
     <div class="inspector-section">
       <div class="inspector-section-head">
         <span class="inspector-section-title">${ico('fileDiff', 'ico-sm')} 本轮流式变更 (Turn Diff)</span>
-        ${diffText ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(diffText)}">${ico('copy', 'ico-xs')} 复制 Diff</button>` : ''}
+        ${diffText ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${copyAttr(diffText)}>${ico('copy', 'ico-xs')} 复制 Diff</button>` : ''}
       </div>
       ${diffFiles.length
-        ? diffFiles.map((f, idx) => `
-            <div class="codex-card codex-diff-card${idx > 2 ? ' is-collapsed' : ''}" style="margin-bottom:8px;">
-              <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="inspector_diff_${idx}">
-                <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
-                <span class="codex-card-title codex-card-mono">${escapeHtml(f.path)}</span>
-                <span class="codex-diff-stats"><span class="diff-stat-add">+${f.added}</span><span class="diff-stat-del">-${f.removed}</span></span>
-              </button>
-              <div class="codex-card-body" style="padding:0;">
-                <pre class="codex-diff-pre">${renderDiffLinesHtml(f.diff)}</pre>
+        ? diffFiles.map((f, idx) => {
+            const cid = `inspector_diff_${idx}`;
+            const isExpanded = expandedMap.has(cid) ? expandedMap.get(cid) : (idx <= 2);
+            const dKey = `insp_diff_${idx}_${f.path}`;
+            return `
+              <div class="codex-card codex-diff-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(cid)}" style="margin-bottom:8px;">
+                <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(cid)}">
+                  <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
+                  <span class="codex-card-title codex-card-mono">${escapeHtml(f.path)}</span>
+                  <span class="codex-diff-stats"><span class="diff-stat-add">+${f.added}</span><span class="diff-stat-del">-${f.removed}</span></span>
+                </button>
+                <div class="codex-card-body" style="padding:0;">
+                  <div class="codex-cmd-meta diff-toolbar">
+                    <span>${f.lineCount} 行</span>
+                    <div style="display:flex;gap:4px;">
+                      <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap" aria-pressed="false">自动换行</button>
+                      <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${copyAttr(f.diff)}>${ico('copy', 'ico-xs')} 复制</button>
+                    </div>
+                  </div>
+                  <pre class="codex-diff-pre">${renderDiffLinesHtml(f.diff, { expanded: expandedDiffs.has(dKey), diffKey: dKey })}</pre>
+                </div>
               </div>
-            </div>
-          `).join('')
+            `;
+          }).join('')
         : '<div class="empty-hint">当前线程尚未产生流式 Turn Diff</div>'}
     </div>
   `;
@@ -1104,7 +1337,7 @@ export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, 
 }
 
 // --- Right Drawer: Tools / Skills / MCP & Workbench Prompts Tab ---
-export function renderToolsTabHtml({ skills, mcpServers, workbench, toolsQuery = '', favSkills = new Set() }) {
+export function renderToolsTabResultsHtml({ skills, mcpServers, workbench, toolsQuery = '', favSkills = new Set() }) {
   const q = String(toolsQuery || '').trim().toLowerCase();
   const rawSkills = Array.isArray(skills) ? skills : [];
   const rawMcp = Array.isArray(mcpServers) ? mcpServers : [];
@@ -1134,15 +1367,6 @@ export function renderToolsTabHtml({ skills, mcpServers, workbench, toolsQuery =
     const hay = `${p.title || p.label || ''} ${p.text || ''}`.toLowerCase();
     return hay.includes(q);
   });
-
-  const searchBarHtml = `
-    <div class="tools-search-bar">
-      <div class="search-box">
-        ${ico('search', 'ico-xs')}
-        <input id="toolsSearchInput" type="search" value="${escapeHtml(toolsQuery)}" placeholder="筛选 Skills、MCP 工具与共享模板..." autocomplete="off" />
-      </div>
-    </div>
-  `;
 
   const skillsHtml = `
     <div class="inspector-section">
@@ -1208,12 +1432,25 @@ export function renderToolsTabHtml({ skills, mcpServers, workbench, toolsQuery =
                 <div class="tool-row-name">${escapeHtml(p.title || p.label || '未命名模板')}</div>
                 <div class="tool-row-desc">${escapeHtml(String(p.text || '').slice(0, 120))}</div>
               </div>
-              <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(p.text || '')}">填入</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" ${copyAttr(p.text || '')}>填入</button>
             </div>
           `).join('')
         : `<div class="empty-hint">${q ? '未找到匹配的模板' : '暂无模板，点击上方新增即可跨端共享'}</div>`}
     </div>
   `;
 
-  return searchBarHtml + promptsHtml + skillsHtml + mcpHtml;
+  return promptsHtml + skillsHtml + mcpHtml;
+}
+
+export function renderToolsTabHtml(opts) {
+  const toolsQuery = opts?.toolsQuery || '';
+  const searchBarHtml = `
+    <div class="tools-search-bar">
+      <div class="search-box">
+        ${ico('search', 'ico-xs')}
+        <input id="toolsSearchInput" type="search" value="${escapeHtml(toolsQuery)}" placeholder="筛选 Skills、MCP 工具与共享模板..." autocomplete="off" />
+      </div>
+    </div>
+  `;
+  return `${searchBarHtml}<div id="toolsTabResults">${renderToolsTabResultsHtml(opts || {})}</div>`;
 }

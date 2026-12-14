@@ -23,13 +23,15 @@ async function runGit(args, cwd, timeout = GIT_TIMEOUT_MS) {
         maxBuffer: GIT_MAX_BUFFER,
         windowsHide: true,
         encoding: 'utf8',
-        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+        env: { ...process.env, LC_ALL: 'C', LANG: 'C', GIT_OPTIONAL_LOCKS: '0' },
       },
     );
-    return { ok: true, stdout: stdout || '', stderr: stderr || '' };
+    return { ok: true, timedOut: false, stdout: stdout || '', stderr: stderr || '' };
   } catch (err) {
+    const timedOut = Boolean(err?.killed || err?.code === 'ETIMEDOUT');
     return {
       ok: false,
+      timedOut,
       error: err?.message || String(err),
       stdout: typeof err?.stdout === 'string' ? err.stdout : '',
       stderr: typeof err?.stderr === 'string' ? err.stderr : '',
@@ -37,37 +39,108 @@ async function runGit(args, cwd, timeout = GIT_TIMEOUT_MS) {
   }
 }
 
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 function isInsideRoot(rootDir, targetPath) {
   const normRoot = path.resolve(rootDir);
   const normTarget = path.resolve(targetPath);
   if (normTarget === normRoot) return true;
-  return normTarget.startsWith(normRoot + path.sep);
+  if (normTarget.startsWith(normRoot + path.sep)) return true;
+  // Also allow matching via canonical realpath (e.g. /var vs /private/var on macOS)
+  const realRoot = realpathSafe(normRoot);
+  const realTarget = realpathSafe(normTarget);
+  if (realTarget === realRoot) return true;
+  return realTarget.startsWith(realRoot + path.sep);
 }
 
-function sanitizeRelFile(repoRoot, rawFile) {
-  const cleaned = String(rawFile || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
-  if (!cleaned || cleaned.includes('\0')) return '';
-  const abs = path.resolve(repoRoot, cleaned);
-  if (!isInsideRoot(repoRoot, abs) || abs === path.resolve(repoRoot)) return '';
-  return path.relative(repoRoot, abs).split(path.sep).join('/');
+function isRealPathInsideRoot(rootDir, targetPath) {
+  const realRoot = realpathSafe(rootDir);
+  const normTarget = path.resolve(targetPath);
+  try {
+    const lst = fs.lstatSync(normTarget);
+    if (lst.isSymbolicLink()) return false;
+    const realTarget = fs.realpathSync(normTarget);
+    return realTarget === realRoot || realTarget.startsWith(realRoot + path.sep);
+  } catch {
+    return isInsideRoot(realRoot, normTarget);
+  }
+}
+
+function sanitizeRelFile(repoRoot, rawFile, baseCwd = '') {
+  const raw = String(rawFile || '').trim();
+  if (!raw || raw.includes('\0')) return '';
+  const realRoot = realpathSafe(repoRoot);
+  const normRoot = path.resolve(repoRoot);
+
+  // Support absolute paths inside repoRoot
+  if (path.isAbsolute(raw)) {
+    const abs = path.resolve(raw);
+    const realAbs = realpathSafe(abs);
+    if (realAbs !== realRoot && realAbs.startsWith(realRoot + path.sep)) {
+      return path.relative(realRoot, realAbs).split(path.sep).join('/');
+    }
+    if (abs !== normRoot && abs.startsWith(normRoot + path.sep)) {
+      return path.relative(normRoot, abs).split(path.sep).join('/');
+    }
+    return '';
+  }
+
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleaned) return '';
+
+  // Support paths relative to subdirectory baseCwd as well as repoRoot (normalize both via realpath for macOS /var -> /private/var)
+  const candidates = [];
+  const fromRoot = path.resolve(realRoot, cleaned);
+  if (baseCwd) {
+    const realBase = realpathSafe(baseCwd);
+    if (realBase !== realRoot && realBase.startsWith(realRoot + path.sep)) {
+      const fromSub = path.resolve(realBase, cleaned);
+      if (fromSub !== realRoot && fromSub.startsWith(realRoot + path.sep)) {
+        if (fs.existsSync(fromSub) && !fs.existsSync(fromRoot)) {
+          candidates.push(fromSub);
+        } else {
+          candidates.push(fromRoot, fromSub);
+        }
+      }
+    }
+  }
+  if (!candidates.includes(fromRoot)) candidates.push(fromRoot);
+
+  for (const abs of candidates) {
+    if (abs === realRoot || !abs.startsWith(realRoot + path.sep)) continue;
+    const rel = path.relative(realRoot, abs);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.split(path.sep).join('/');
+    }
+  }
+  return '';
 }
 
 async function resolveRepoRoot(cwd) {
   const raw = String(cwd || '').trim();
-  if (!raw) return { cwd: '', repoRoot: '' };
+  if (!raw) return { cwd: '', repoRoot: '', timedOut: false };
   const resolved = path.resolve(raw);
   try {
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      return { cwd: resolved, repoRoot: '' };
+      return { cwd: resolved, repoRoot: '', timedOut: false };
     }
   } catch {
-    return { cwd: resolved, repoRoot: '' };
+    return { cwd: resolved, repoRoot: '', timedOut: false };
   }
   const top = await runGit(['rev-parse', '--show-toplevel'], resolved);
-  if (!top.ok || !top.stdout.trim()) {
-    return { cwd: resolved, repoRoot: '' };
+  if (top.timedOut) {
+    return { cwd: resolved, repoRoot: '', timedOut: true, error: top.error || 'Git timeout' };
   }
-  return { cwd: resolved, repoRoot: path.resolve(top.stdout.trim()) };
+  if (!top.ok || !top.stdout.trim()) {
+    return { cwd: resolved, repoRoot: '', timedOut: false };
+  }
+  return { cwd: resolved, repoRoot: path.resolve(top.stdout.trim()), timedOut: false };
 }
 
 function parsePorcelainBranch(headerLine) {
@@ -145,7 +218,7 @@ function parseNumstatZ(stdout) {
 
 function countUntrackedFileLines(repoRoot, relFile) {
   const abs = path.resolve(repoRoot, relFile);
-  if (!isInsideRoot(repoRoot, abs)) return 0;
+  if (!isInsideRoot(repoRoot, abs) || !isRealPathInsideRoot(repoRoot, abs)) return 0;
   try {
     const st = fs.lstatSync(abs);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_UNTRACKED_STAT_BYTES) return 0;
@@ -164,7 +237,7 @@ function countUntrackedFileLines(repoRoot, relFile) {
 
 function buildUntrackedDiff(repoRoot, relFile) {
   const abs = path.resolve(repoRoot, relFile);
-  if (!isInsideRoot(repoRoot, abs)) {
+  if (!isInsideRoot(repoRoot, abs) || !isRealPathInsideRoot(repoRoot, abs)) {
     return { diff: '', truncated: false, added: 0, removed: 0 };
   }
   let st;
@@ -243,7 +316,24 @@ function countDiffAddedRemoved(diffText) {
 }
 
 export async function getGitStatus(cwd) {
-  const { cwd: resolvedCwd, repoRoot } = await resolveRepoRoot(cwd);
+  const { cwd: resolvedCwd, repoRoot, timedOut } = await resolveRepoRoot(cwd);
+  if (timedOut) {
+    return {
+      ok: false,
+      timedOut: true,
+      error: 'Git 仓库检测超时',
+      isGitRepo: false,
+      cwd: resolvedCwd,
+      repoRoot: '',
+      branch: '',
+      ahead: 0,
+      behind: 0,
+      clean: true,
+      totalAdded: 0,
+      totalRemoved: 0,
+      files: [],
+    };
+  }
   if (!repoRoot) {
     return {
       ok: true,
@@ -260,18 +350,19 @@ export async function getGitStatus(cwd) {
     };
   }
 
-  const [statusRes, unstagedNumRes, stagedNumRes] = await Promise.all([
+  const [statusRes, headNumRes] = await Promise.all([
     runGit(['status', '--porcelain=v1', '-b', '-uall', '-z'], repoRoot),
-    runGit(['diff', '--numstat', '-z'], repoRoot),
-    runGit(['diff', '--cached', '--numstat', '-z'], repoRoot),
+    runGit(['diff', 'HEAD', '--numstat', '-z'], repoRoot),
   ]);
 
-  if (!statusRes.ok) {
+  if (statusRes.timedOut || headNumRes.timedOut) {
     return {
-      ok: true,
-      isGitRepo: false,
+      ok: false,
+      timedOut: true,
+      error: 'Git 状态查询超时',
+      isGitRepo: true,
       cwd: resolvedCwd,
-      repoRoot: '',
+      repoRoot,
       branch: '',
       ahead: 0,
       behind: 0,
@@ -282,8 +373,41 @@ export async function getGitStatus(cwd) {
     };
   }
 
-  const unstagedMap = parseNumstatZ(unstagedNumRes.stdout);
-  const stagedMap = parseNumstatZ(stagedNumRes.stdout);
+  if (!statusRes.ok) {
+    return {
+      ok: false,
+      timedOut: false,
+      error: statusRes.error || 'Git 状态查询失败',
+      isGitRepo: true,
+      cwd: resolvedCwd,
+      repoRoot,
+      branch: '',
+      ahead: 0,
+      behind: 0,
+      clean: true,
+      totalAdded: 0,
+      totalRemoved: 0,
+      files: [],
+    };
+  }
+
+  let statMap;
+  if (headNumRes.ok) {
+    // Use `git diff HEAD --numstat -z` so staged+unstaged changes on the same file are never double-counted
+    statMap = parseNumstatZ(headNumRes.stdout);
+  } else {
+    // Fallback for unborn repo (no HEAD commit yet)
+    const [unstagedNumRes, stagedNumRes] = await Promise.all([
+      runGit(['diff', '--numstat', '-z'], repoRoot),
+      runGit(['diff', '--cached', '--numstat', '-z'], repoRoot),
+    ]);
+    statMap = parseNumstatZ(stagedNumRes.stdout);
+    const unstagedMap = parseNumstatZ(unstagedNumRes.stdout);
+    for (const [fp, u] of unstagedMap.entries()) {
+      const prev = statMap.get(fp) || { added: 0, removed: 0 };
+      statMap.set(fp, { added: prev.added + u.added, removed: prev.removed + u.removed });
+    }
+  }
 
   const tokens = statusRes.stdout.split('\0');
   let branch = '';
@@ -313,10 +437,9 @@ export async function getGitStatus(cwd) {
     if (!filePath || filePath.endsWith('/')) continue;
 
     const { status, staged, unstaged } = mapPorcelainStatus(x, y);
-    const uStat = unstagedMap.get(filePath) || { added: 0, removed: 0 };
-    const sStat = stagedMap.get(filePath) || { added: 0, removed: 0 };
-    let added = uStat.added + sStat.added;
-    const removed = uStat.removed + sStat.removed;
+    const fStat = statMap.get(filePath) || { added: 0, removed: 0 };
+    let added = fStat.added;
+    const removed = fStat.removed;
 
     if (status === '?' && added === 0 && untrackedCounted < MAX_UNTRACKED_STAT_FILES) {
       untrackedCounted += 1;
@@ -364,7 +487,21 @@ export async function getGitStatus(cwd) {
 
 export async function getGitDiff(cwd, file = '') {
   const rawFile = String(file || '').trim();
-  const { repoRoot } = await resolveRepoRoot(cwd);
+  const { cwd: resolvedCwd, repoRoot, timedOut } = await resolveRepoRoot(cwd);
+  if (timedOut) {
+    return {
+      ok: false,
+      timedOut: true,
+      error: 'Git 仓库检测超时',
+      isGitRepo: false,
+      branch: '',
+      file: rawFile,
+      diff: '',
+      truncated: false,
+      added: 0,
+      removed: 0,
+    };
+  }
   if (!repoRoot) {
     return {
       ok: true,
@@ -382,6 +519,20 @@ export async function getGitDiff(cwd, file = '') {
     runGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot),
     runGit(['rev-parse', '--verify', '--quiet', 'HEAD'], repoRoot),
   ]);
+  if (branchRes.timedOut || headRes.timedOut) {
+    return {
+      ok: false,
+      timedOut: true,
+      error: 'Git Diff 查询超时',
+      isGitRepo: true,
+      branch: '',
+      file: rawFile,
+      diff: '',
+      truncated: false,
+      added: 0,
+      removed: 0,
+    };
+  }
   let branch = branchRes.ok ? branchRes.stdout.trim() : '';
   if (branch === 'HEAD') {
     const shortRes = await runGit(['rev-parse', '--short', 'HEAD'], repoRoot);
@@ -390,7 +541,7 @@ export async function getGitDiff(cwd, file = '') {
   const hasHead = headRes.ok && Boolean(headRes.stdout.trim());
 
   if (rawFile) {
-    const cleanFile = sanitizeRelFile(repoRoot, rawFile);
+    const cleanFile = sanitizeRelFile(repoRoot, rawFile, resolvedCwd);
     if (!cleanFile) {
       return {
         ok: true,

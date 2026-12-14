@@ -1,6 +1,6 @@
 /* ==========================================================================
-   Codex AW v1.2.0 — Main Frontend Controller
-   Zero external dependencies · 100% Emoji-free · Theme UI Forge compliant
+   Codex AW v1.4.0 — Main Frontend Controller
+   Zero external dependencies · 100% Emoji-free · Modern responsive UI compliant
    ========================================================================== */
 
 import { ico } from './icons.js';
@@ -20,17 +20,30 @@ import {
   extractTokenUsageSummary,
   formatNumberCompact,
   formatTimeAgo,
+  getCopyPayload,
+  registerCopyPayload,
   renderApprovalBannerHtml,
   renderDiffLinesHtml,
   renderInspectorTabHtml,
   renderPlanBannerHtml,
   renderRateLimitMiniHtml,
   renderRateLimitPopoverHtml,
+  renderSingleCodexItem,
   renderThreadTimelineHtml,
   renderToolsTabHtml,
+  renderToolsTabResultsHtml,
+  truncateTerminalOutput,
 } from './codex-render.js';
 
-const APP_VERSION = '1.3.2';
+const APP_VERSION = '1.4.0';
+
+function isRightOverlayMode() {
+  return window.matchMedia('(max-width: 1120px)').matches;
+}
+
+function isSidebarOverlayMode() {
+  return window.matchMedia('(max-width: 820px), (max-height: 500px) and (orientation: landscape)').matches;
+}
 
 const SORT_LABELS = {
   active_pinned_updated: '置顶 + 活跃优先',
@@ -68,7 +81,7 @@ function normalizeSortMode(raw) {
 
 const PALETTES = [
   { id: 'obsidian', name: '翡翠黑曜石', sub: 'Codex 默认 · 深邃曜石与翡翠终端', theme: 'dark', themeColor: '#070d0f', fullRow: true },
-  { id: 'midnight', name: '午夜玻璃', sub: 'Theme 深海青蓝与极光', theme: 'dark', themeColor: '#0a101d' },
+  { id: 'midnight', name: '午夜玻璃', sub: '深海青蓝与极光', theme: 'dark', themeColor: '#0a101d' },
   { id: 'gilded', name: '鎏金黄铜', sub: '暖浓缩咖与 24K 黄铜金', theme: 'dark', themeColor: '#120f0d' },
   { id: 'sky', name: '澄空浅蓝', sub: '日间瓷蓝与樱花粉点缀', theme: 'light', themeColor: '#f4f8fe' },
   { id: 'cream', name: '暖瓷奶油', sub: '杂志温润奶油纸与焦糖棕', theme: 'light', themeColor: '#faf5eb' },
@@ -170,6 +183,8 @@ const state = {
   livePlanByThread: new Map(),
   liveTokensByThread: new Map(),
   pendingApprovals: [],
+  inFlightApprovals: new Set(),
+  recentlyResolvedApprovals: new Map(), // reqId -> expiresAtMs (10s TTL)
   questionDrafts: new Map(), // reqId -> { [qId]: { selected: Set, text: '' } }
 
   // Sidebar filters & prefs
@@ -185,6 +200,7 @@ const state = {
   // View state
   collapseAll: false,
   expandedCards: new Map(),
+  expandedDiffs: new Set(),
   visibleTurnLimit: 24,
   planBannerExpanded: false,
   rightOpen: false,
@@ -240,7 +256,25 @@ const state = {
   sse: null,
   sseReconnectTimer: 0,
   sseHadDisconnect: false,
+  sseReconnectCount: 0,
+  lastEventId: '',
+  clientErrors: [],
+  openThreadSeq: 0,
+  modalRenderToken: 0,
+  sendingPrompt: false,
+  optimisticUserTurn: null,
+  turnStartedAtByThread: new Map(),
+  turnTimerInterval: 0,
   renderRaf: 0,
+  renderTimer: 0,
+  renderLastTs: 0,
+  renderPendingFull: false,
+  renderPendingScroll: false,
+  pendingPatchItems: new Set(),
+  btwRenderTimer: 0,
+  unsubNetCtx: null,
+  voiceRecognition: null,
+  voiceRecording: false,
   toastTimer: 0,
   isNearBottom: true,
   hasUnreadBelow: false,
@@ -350,6 +384,7 @@ function applyAppearance({ palette, uiStyle, motionTier, fontZoom } = {}, persis
 
 // --- Modal System (SpireUIStack + .ps-focus-blur, zero native dialogs) ---
 function openModal(title, bodyHtml, onMount = null) {
+  const token = ++state.modalRenderToken;
   const overlay = $('modalOverlay');
   $('modalTitle').textContent = title;
   const body = $('modalBody');
@@ -358,15 +393,35 @@ function openModal(title, bodyHtml, onMount = null) {
   sfx.modalOpen();
   SpireUIStack.push('main-modal', () => closeModal(true));
   if (typeof onMount === 'function') onMount(body);
+  return token;
 }
 
 function closeModal(fromStack = false) {
   const overlay = $('modalOverlay');
   if (overlay.classList.contains('hidden')) return;
+  state.modalRenderToken += 1;
   overlay.classList.add('hidden');
   $('modalBody').innerHTML = '';
   sfx.modalClose();
   if (!fromStack) SpireUIStack.pop('main-modal');
+}
+
+function filterResolvedApprovals(list) {
+  const now = Date.now();
+  for (const [k, exp] of state.recentlyResolvedApprovals.entries()) {
+    if (exp <= now) state.recentlyResolvedApprovals.delete(k);
+  }
+  return (Array.isArray(list) ? list : []).filter((a) => {
+    const rid = String(a?.requestId ?? '');
+    const exp = state.recentlyResolvedApprovals.get(rid);
+    return !exp || exp <= now;
+  });
+}
+
+function recordClientError(msg) {
+  const entry = `${new Date().toISOString().slice(11, 19)} ${String(msg || '').slice(0, 240)}`;
+  state.clientErrors.push(entry);
+  if (state.clientErrors.length > 20) state.clientErrors.shift();
 }
 
 function openConfirmModal({ title, message, confirmLabel = '确认', danger = false, onConfirm }) {
@@ -457,6 +512,13 @@ function closeAllPopovers(exceptId = null) {
 function showLockScreen(errMsg = '') {
   state.authenticated = false;
   clearInterval(state.peerPollTimer);
+  clearInterval(state.turnTimerInterval);
+  state.turnTimerInterval = 0;
+  stopVoiceDictation(true);
+  if (typeof state.unsubNetCtx === 'function') {
+    try { state.unsubNetCtx(); } catch {}
+    state.unsubNetCtx = null;
+  }
   closeSse();
   $('appShell').classList.add('hidden');
   $('lockScreen').classList.remove('hidden');
@@ -688,7 +750,7 @@ function enterDraftMode({ cwd = '', title = '', preserveHandoff = false } = {}) 
   state.composerMentions = [];
   if (targetCwd) state.fileTreeCwd = targetCwd;
   closeAllPopovers();
-  if (window.innerWidth <= 1024) closeMobileSidebar();
+  if (isSidebarOverlayMode()) closeMobileSidebar();
 
   renderSidebar();
   renderTopbar();
@@ -1291,8 +1353,10 @@ function renderTopbar() {
   const att = getThreadAttention(t);
   const meta = ATTENTION_META[att];
   const sbMeta = SANDBOX_OPTIONS.find((s) => s.id === (t.sandbox || state.selectedSandbox)) || SANDBOX_OPTIONS[1];
+  const isRun = isThreadRunning(t);
+  const elapsedText = isRun ? formatTurnElapsed(t.id) : '';
   subEl.innerHTML = `
-    <span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span> ${escapeHtml(att === 'idle' ? '就绪' : meta.label)}</span>
+    <span class="topbar-sub-state"><span class="dot ${meta.dotCls}"></span> ${escapeHtml(att === 'idle' ? '就绪' : meta.label)}${isRun ? ` <span id="turnElapsedBadge" class="turn-elapsed-badge">${escapeHtml(elapsedText || '0s')}</span>` : ''}</span>
     <span class="topbar-sub-sep">·</span>
     <span>${escapeHtml(proj)}</span>
     <span class="topbar-sub-sep">·</span>
@@ -1300,6 +1364,7 @@ function renderTopbar() {
     <span class="topbar-sub-sep">·</span>
     <span${sbMeta.danger ? ' style="color:var(--danger);font-weight:700;"' : ''}>${escapeHtml(sbMeta.short)}</span>
   `;
+  syncTurnElapsedTimer();
   moreWrap?.classList.remove('hidden');
 
   const menu = $('sessionMoreMenu');
@@ -1318,6 +1383,7 @@ function renderTopbar() {
       <button type="button" class="session-more-item" data-action="thread-compact">${ico('minimize2', 'ico-sm')}<span>压缩上下文 (Compact)</span></button>
       <button type="button" class="session-more-item" data-action="thread-revert">${ico('rotateCcw', 'ico-sm')}<span>撤回上一轮 (Revert)</span></button>
       <button type="button" class="session-more-item" data-action="thread-review">${ico('shieldCheck', 'ico-sm')}<span>启动代码审查 (Review)</span></button>
+      <button type="button" class="session-more-item" data-action="thread-digest">${ico('fileText', 'ico-sm')}<span>复盘沉淀 (Digest)</span></button>
       <button type="button" class="session-more-item" data-action="thread-handoff-peer">${ico('external', 'ico-sm')}<span>移交到 Antigravity 评审</span></button>
       <button type="button" class="session-more-item" data-action="thread-export">${ico('download', 'ico-sm')}<span>导出 Markdown</span></button>
       <div class="session-more-sep"></div>
@@ -1346,7 +1412,10 @@ function renderApprovalBanner() {
     const bCur = b.threadId === state.currentThreadId ? 0 : 1;
     return aCur - bCur;
   });
-  banner.innerHTML = renderApprovalBannerHtml(sorted, state.currentThreadId, getThreadTitle);
+  banner.innerHTML = renderApprovalBannerHtml(sorted, state.currentThreadId, getThreadTitle, {
+    questionDrafts: state.questionDrafts,
+    inFlightApprovals: state.inFlightApprovals,
+  });
   banner.classList.remove('hidden');
 }
 
@@ -1404,12 +1473,16 @@ function renderWelcomeCanvas() {
   `;
 }
 
-function renderChatCanvas(forceScrollBottom = false) {
+function renderChatCanvas(forceScrollBottom = false, opts = {}) {
   const inner = $('chatInner');
   const scroll = $('chatScroll');
   if (!inner || !scroll) return;
 
   if (!state.currentThreadId || !state.currentThread) {
+    if (state.currentThreadId && !state.currentThread) {
+      inner.innerHTML = '<div class="empty-state" style="padding:48px 16px;"><p style="color:var(--text-muted);">正在加载线程记录...</p></div>';
+      return;
+    }
     inner.innerHTML = renderWelcomeCanvas();
     return;
   }
@@ -1418,9 +1491,11 @@ function renderChatCanvas(forceScrollBottom = false) {
   const html = renderThreadTimelineHtml(state.currentThread, streamingMap, {
     collapseAll: state.collapseAll,
     expandedMap: state.expandedCards,
+    expandedDiffs: state.expandedDiffs,
     threadTitleLookup: getThreadTitle,
     visibleTurnLimit: state.visibleTurnLimit,
     activeTurnId: state.currentThread.activeTurnId || '',
+    optimisticUserTurn: state.optimisticUserTurn,
   });
 
   if (!html.trim()) {
@@ -1439,7 +1514,7 @@ function renderChatCanvas(forceScrollBottom = false) {
     inner.innerHTML = html;
   }
 
-  if (state.chatSearchOpen && state.chatSearchQuery) {
+  if (!opts.skipSearchHighlight && state.chatSearchOpen && state.chatSearchQuery) {
     applyChatSearchHighlight();
   }
 
@@ -1453,15 +1528,159 @@ function renderChatCanvas(forceScrollBottom = false) {
   }
 }
 
-function scheduleChatRender(forceScrollBottom = false) {
-  if (state.renderRaf) return;
-  state.renderRaf = requestAnimationFrame(() => {
-    state.renderRaf = 0;
-    renderChatCanvas(forceScrollBottom);
+function patchStreamingItemInPlace(itemId) {
+  const inner = $('chatInner');
+  const tid = state.currentThreadId;
+  if (!inner || !tid || !itemId) return false;
+  const streamingMap = state.streamingByThread.get(tid);
+  const liveItem = streamingMap?.[itemId];
+  if (!liveItem) return false;
+
+  const existingEl = inner.querySelector(`[data-item-id="${CSS.escape(String(itemId))}"]`);
+  if (!existingEl) return false;
+
+  const merged = { ...(liveItem.raw || {}), ...liveItem, id: itemId };
+  const type = merged.type || 'unknown';
+
+  // Fast-path terminal output update preserving inner terminal scroll position
+  if (type === 'commandExecution') {
+    const termEl = existingEl.querySelector('.codex-cmd-terminal');
+    if (termEl) {
+      const nearTermBottom = (termEl.scrollHeight - termEl.scrollTop - termEl.clientHeight) <= 28;
+      const prevTermTop = termEl.scrollTop;
+      const output = String(merged.aggregatedOutput ?? merged.commandOutput ?? merged.raw?.aggregatedOutput ?? '');
+      const trunc = truncateTerminalOutput(output);
+      termEl.textContent = trunc.display || (merged.status === 'inProgress' || merged.status === 'running' ? '正在等待命令输出...' : '(无标准输出)');
+      const copyBtn = existingEl.querySelector('.codex-cmd-meta [data-action="copy-text"]');
+      if (copyBtn) {
+        const key = registerCopyPayload(output || String(merged.command || ''));
+        if (key) {
+          copyBtn.dataset.copyKey = key;
+          delete copyBtn.dataset.text;
+        }
+      }
+      if (nearTermBottom) termEl.scrollTop = termEl.scrollHeight;
+      else termEl.scrollTop = prevTermTop;
+      return true;
+    }
+  }
+
+  // In-place replacement of the single item node for agentMessage / reasoning / fileChange / plan
+  const html = renderSingleCodexItem(merged, state.collapseAll, state.expandedCards, null, {
+    fallbackId: String(itemId),
+    expandedDiffs: state.expandedDiffs,
+  });
+  if (!html) return false;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  const nextEl = tpl.content.firstElementChild;
+  if (!nextEl) return false;
+  existingEl.replaceWith(nextEl);
+  return true;
+}
+
+function flushStreamingRender() {
+  state.renderTimer = 0;
+  state.renderLastTs = Date.now();
+  const forceScroll = state.renderPendingScroll;
+  const needFull = state.renderPendingFull;
+  const patchIds = Array.from(state.pendingPatchItems);
+  state.renderPendingScroll = false;
+  state.renderPendingFull = false;
+  state.pendingPatchItems.clear();
+
+  let patchedAll = !needFull && patchIds.length > 0;
+  if (patchedAll) {
+    for (const id of patchIds) {
+      if (!patchStreamingItemInPlace(id)) {
+        patchedAll = false;
+        break;
+      }
+    }
+  }
+
+  if (patchedAll) {
+    const scroll = $('chatScroll');
+    if (scroll) {
+      if (forceScroll || state.isNearBottom) {
+        scroll.scrollTop = scroll.scrollHeight;
+        state.hasUnreadBelow = false;
+        $('scrollUnreadDot')?.classList.add('hidden');
+      } else {
+        state.hasUnreadBelow = true;
+        $('scrollUnreadDot')?.classList.remove('hidden');
+      }
+    }
+  } else {
+    renderChatCanvas(forceScroll, { skipSearchHighlight: true });
     renderComposerControls();
     renderPlanBanner();
-    if (state.rightOpen && state.rightTab === 'inspector') renderRightPane();
-  });
+  }
+}
+
+function scheduleChatRender(forceScrollBottom = false, patchItemId = null) {
+  if (forceScrollBottom) state.renderPendingScroll = true;
+  if (patchItemId) {
+    state.pendingPatchItems.add(String(patchItemId));
+  } else {
+    state.renderPendingFull = true;
+  }
+  if (state.renderTimer) return;
+  const elapsed = Date.now() - state.renderLastTs;
+  const delay = elapsed >= 90 ? 16 : Math.max(16, 90 - elapsed);
+  state.renderTimer = setTimeout(flushStreamingRender, delay);
+}
+
+function formatCompactModelLabel(rawName) {
+  const s = String(rawName || '').trim();
+  if (!s) return '默认模型';
+  return s
+    .replace(/^openai\//i, '')
+    .replace(/\s*\([^)]*\)\s*/g, '')
+    .replace(/^GPT-(\d+(?:\.\d+)?)-Codex/i, 'GPT-$1')
+    .trim() || s;
+}
+
+function formatTurnElapsed(threadId) {
+  if (!threadId) return '';
+  let started = state.turnStartedAtByThread.get(threadId);
+  if (!started) {
+    const t = state.currentThread?.id === threadId ? state.currentThread : getThreadById(threadId);
+    const turns = Array.isArray(t?.turns) ? t.turns : [];
+    const lastTurn = turns[turns.length - 1];
+    const raw = lastTurn?.startedAt || lastTurn?.createdAt || t?.lastActivityAt || 0;
+    const ms = typeof raw === 'number' ? (raw < 1e12 ? raw * 1000 : raw) : Date.parse(raw);
+    started = Number.isFinite(ms) && ms > 0 ? ms : Date.now();
+    state.turnStartedAtByThread.set(threadId, started);
+  }
+  const sec = Math.max(0, Math.floor((Date.now() - started) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${m}m${rem < 10 ? '0' : ''}${rem}s`;
+}
+
+function syncTurnElapsedTimer() {
+  const tid = state.currentThreadId;
+  const t = state.currentThread || getThreadById(tid);
+  const running = Boolean(tid && isThreadRunning(t));
+  if (!running) {
+    if (state.turnTimerInterval) {
+      clearInterval(state.turnTimerInterval);
+      state.turnTimerInterval = 0;
+    }
+    return;
+  }
+  const updateBadge = () => {
+    const badge = $('turnElapsedBadge');
+    if (badge && state.currentThreadId) {
+      badge.textContent = formatTurnElapsed(state.currentThreadId);
+    }
+  };
+  updateBadge();
+  if (!state.turnTimerInterval) {
+    state.turnTimerInterval = setInterval(updateBadge, 1000);
+  }
 }
 
 // --- Composer Controls (Model/Effort, Sandbox, Approval Policy, Dual Stop+Send) ---
@@ -1475,9 +1694,11 @@ function renderComposerControls() {
   const queueStrip = $('queueStrip');
 
   const modelObj = state.models.find((m) => (m.id || m.model) === state.selectedModel);
-  const modelLabel = modelObj?.displayName || modelObj?.id || state.selectedModel || '默认模型';
+  const fullModelLabel = modelObj?.displayName || modelObj?.id || state.selectedModel || '默认模型';
+  const compactModelLabel = formatCompactModelLabel(fullModelLabel);
   if (modelBtn) {
-    modelBtn.innerHTML = `${ico('cpu', 'ico-xs')}<span class="model-tier-name">${escapeHtml(modelLabel)}</span><span class="model-tier-th pill-badge">${escapeHtml(state.selectedEffort || 'medium')}</span>`;
+    modelBtn.title = `模型：${fullModelLabel} · 推理强度：${state.selectedEffort || 'medium'}`;
+    modelBtn.innerHTML = `${ico('cpu', 'ico-xs')}<span class="model-tier-name">${escapeHtml(compactModelLabel)}</span><span class="model-tier-th pill-badge">${escapeHtml(state.selectedEffort || 'medium')}</span>`;
   }
 
   const sb = SANDBOX_OPTIONS.find((s) => s.id === state.selectedSandbox) || SANDBOX_OPTIONS[1];
@@ -1492,6 +1713,15 @@ function renderComposerControls() {
     apBtn.innerHTML = `${ico('shieldCheck', 'ico-xs')}<span>${escapeHtml(ap.short)}</span>`;
   }
 
+  // Red top border when full-access + never approval (unattended high-risk mode)
+  const composerBox = document.querySelector('.composer-box');
+  if (composerBox) {
+    composerBox.classList.toggle(
+      'composer-danger-auto',
+      state.selectedSandbox === 'danger-full-access' && state.selectedApproval === 'never',
+    );
+  }
+
   const tok = extractTokenUsageSummary(
     (state.currentThreadId && state.liveTokensByThread.get(state.currentThreadId))
       || state.currentThread?.tokenUsage
@@ -1499,13 +1729,34 @@ function renderComposerControls() {
   );
   if (ctxBadge) {
     if (tok && tok.total > 0) {
+      const highCtx = tok.ctxPct !== null && tok.ctxPct > 85;
       ctxBadge.textContent = tok.ctxWindow > 0 && tok.ctxPct !== null
-        ? `${formatNumberCompact(tok.total)} · ${tok.ctxPct}%`
+        ? `${formatNumberCompact(tok.total)} · ${tok.ctxPct}%${highCtx ? ' · /compact' : ''}`
         : `${formatNumberCompact(tok.total)} tok`;
+      ctxBadge.classList.toggle('is-warn', tok.ctxPct !== null && tok.ctxPct > 75 && tok.ctxPct <= 85);
+      ctxBadge.classList.toggle('is-danger', highCtx);
+      ctxBadge.title = highCtx ? '上下文占用已超过 85%，建议点击或输入 /compact 压缩上下文' : '当前线程上下文 Token 占用';
       ctxBadge.classList.remove('hidden');
     } else {
       ctxBadge.textContent = '';
+      ctxBadge.classList.remove('is-warn', 'is-danger');
       ctxBadge.classList.add('hidden');
+    }
+  }
+  const ctxBar = $('ctxProgressBar');
+  const ctxFill = $('ctxProgressFill');
+  if (ctxBar && ctxFill) {
+    if (tok && tok.ctxWindow > 0 && tok.ctxPct !== null) {
+      const pct = Math.max(0, Math.min(100, tok.ctxPct));
+      ctxBar.classList.remove('hidden');
+      ctxBar.setAttribute('aria-valuenow', String(pct));
+      ctxFill.style.width = `${pct}%`;
+      ctxFill.classList.toggle('is-warn', pct > 75 && pct <= 85);
+      ctxFill.classList.toggle('is-danger', pct > 85);
+    } else {
+      ctxBar.classList.add('hidden');
+      ctxFill.style.width = '0%';
+      ctxFill.classList.remove('is-warn', 'is-danger');
     }
   }
 
@@ -1627,12 +1878,12 @@ function renderRateLimitMini() {
 }
 
 // --- Popover Content Builders ---
-function openModelPopover() {
+function openModelPopover(forceOpen = false) {
   const pop = $('modelPopover');
   if (!pop) return;
-  const open = pop.classList.contains('hidden');
-  closeAllPopovers(open ? 'modelPopover' : null);
-  if (!open) return;
+  const shouldOpen = forceOpen ? true : pop.classList.contains('hidden');
+  closeAllPopovers(shouldOpen ? 'modelPopover' : null);
+  if (!shouldOpen) return;
 
   const modelList = state.models.length
     ? state.models
@@ -1774,53 +2025,62 @@ function toggleFavSkill(skillName) {
   if (state.atSkillMode === 'skill') renderAtSkillPopover();
 }
 
-function renderSkillPopoverBody() {
+function renderSkillPopoverResults() {
   const pop = $('skillPopover');
   if (!pop) return;
   const q = state.skillPopoverQuery.trim().toLowerCase();
   const all = getMergedSkillsList();
   const list = all.filter((s) => !q || `${s.name} ${s.description || s.summary || ''}`.toLowerCase().includes(q));
+  const countEl = pop.querySelector('#skillPopoverCount');
+  if (countEl) countEl.textContent = `本地 Codex Skills (${list.length})`;
+  const listEl = pop.querySelector('#skillPopoverList');
+  if (!listEl) return;
+  listEl.innerHTML = list.length
+    ? list.slice(0, 40).map((s) => {
+        const isFav = state.favSkills.has(s.name);
+        return `
+          <div class="popover-row-wrap">
+            <button type="button" class="policy-opt-card" style="flex:1;margin-top:0;" data-action="insert-prompt" data-text="${escapeHtml(`$${s.name} `)}">
+              <div class="policy-opt-body">
+                <div class="policy-opt-title">$${escapeHtml(s.name)}</div>
+                ${s.description || s.summary ? `<div class="policy-opt-desc">${escapeHtml(String(s.description || s.summary).slice(0, 110))}</div>` : ''}
+              </div>
+            </button>
+            <button type="button" class="icon-btn btw-mini-btn${isFav ? ' star-active' : ''}" data-action="toggle-fav-skill" data-skill-name="${escapeHtml(s.name)}" title="${isFav ? '取消收藏' : '星标置顶'}" aria-label="${isFav ? '取消收藏' : '星标置顶'}">${ico(isFav ? 'starFilled' : 'star', 'ico-xs')}</button>
+          </div>
+        `;
+      }).join('')
+    : '<div class="empty-hint">未找到匹配的 Skills</div>';
+}
+
+function renderSkillPopoverBody() {
+  const pop = $('skillPopover');
+  if (!pop) return;
+  const existingInp = pop.querySelector('#skillPopoverSearch');
+  if (existingInp && pop.querySelector('#skillPopoverList')) {
+    if (existingInp.value !== state.skillPopoverQuery) existingInp.value = state.skillPopoverQuery;
+    renderSkillPopoverResults();
+    return;
+  }
   pop.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-      <span style="font-size:12px;font-weight:700;color:var(--text-muted);">本地 Codex Skills (${list.length})</span>
+      <span id="skillPopoverCount" style="font-size:12px;font-weight:700;color:var(--text-muted);">本地 Codex Skills</span>
       <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-tools">${ico('refresh', 'ico-xs')}</button>
     </div>
-    <div class="search-box" style="margin-bottom:8px;height:34px;">
+    <div class="search-box" style="margin-bottom:8px;min-height:36px;">
       ${ico('search', 'ico-xs')}
       <input id="skillPopoverSearch" type="search" value="${escapeHtml(state.skillPopoverQuery)}" placeholder="筛选技能名称或描述..." autocomplete="off" />
     </div>
-    <div style="max-height:240px;overflow-y:auto;">
-      ${list.length
-        ? list.slice(0, 40).map((s) => {
-            const isFav = state.favSkills.has(s.name);
-            return `
-              <div class="popover-row-wrap">
-                <button type="button" class="policy-opt-card" style="flex:1;margin-top:0;" data-action="insert-prompt" data-text="${escapeHtml(`$${s.name} `)}">
-                  <div class="policy-opt-body">
-                    <div class="policy-opt-title">$${escapeHtml(s.name)}</div>
-                    ${s.description || s.summary ? `<div class="policy-opt-desc">${escapeHtml(String(s.description || s.summary).slice(0, 110))}</div>` : ''}
-                  </div>
-                </button>
-                <button type="button" class="icon-btn btw-mini-btn${isFav ? ' star-active' : ''}" data-action="toggle-fav-skill" data-skill-name="${escapeHtml(s.name)}" title="${isFav ? '取消收藏' : '星标置顶'}" aria-label="${isFav ? '取消收藏' : '星标置顶'}">${ico(isFav ? 'starFilled' : 'star', 'ico-xs')}</button>
-              </div>
-            `;
-          }).join('')
-        : '<div class="empty-hint">未找到匹配的 Skills</div>'}
-    </div>
+    <div id="skillPopoverList" style="max-height:240px;overflow-y:auto;"></div>
   `;
   const inp = pop.querySelector('#skillPopoverSearch');
   if (inp) {
     inp.addEventListener('input', () => {
       state.skillPopoverQuery = inp.value;
-      const pos = inp.selectionStart ?? inp.value.length;
-      renderSkillPopoverBody();
-      const next = $('skillPopover')?.querySelector('#skillPopoverSearch');
-      if (next) {
-        next.focus();
-        try { next.setSelectionRange(pos, pos); } catch {}
-      }
+      renderSkillPopoverResults();
     });
   }
+  renderSkillPopoverResults();
 }
 
 function openSkillPopover() {
@@ -1835,7 +2095,7 @@ function openSkillPopover() {
   sfx.tap();
 }
 
-function renderTplPopoverBody() {
+function renderTplPopoverResults() {
   const pop = $('tplPopover');
   if (!pop) return;
   const q = state.tplPopoverQuery.trim().toLowerCase();
@@ -1844,41 +2104,54 @@ function renderTplPopoverBody() {
     ...(state.config?.customPrompts || []).map((p) => ({ title: p.label, text: p.text })),
   ];
   const prompts = all.filter((p) => !q || `${p.title || p.label || ''} ${p.text || ''}`.toLowerCase().includes(q));
+  const countEl = pop.querySelector('#tplPopoverCount');
+  if (countEl) countEl.textContent = `共享 Prompt 模板 (${prompts.length})`;
+  const listEl = pop.querySelector('#tplPopoverList');
+  if (!listEl) return;
+  listEl.innerHTML = prompts.length
+    ? prompts.map((p) => {
+        const key = registerCopyPayload(p.text || '');
+        const attr = key ? `data-copy-key="${escapeHtml(key)}"` : `data-text="${escapeHtml(p.text || '')}"`;
+        return `
+          <button type="button" class="policy-opt-card" data-action="insert-prompt" ${attr}>
+            <div class="policy-opt-body">
+              <div class="policy-opt-title">${escapeHtml(p.title || p.label || '模板')}</div>
+              <div class="policy-opt-desc">${escapeHtml(String(p.text || '').slice(0, 120))}</div>
+            </div>
+          </button>
+        `;
+      }).join('')
+    : '<div class="empty-hint">暂无匹配模板</div>';
+}
+
+function renderTplPopoverBody() {
+  const pop = $('tplPopover');
+  if (!pop) return;
+  const existingInp = pop.querySelector('#tplPopoverSearch');
+  if (existingInp && pop.querySelector('#tplPopoverList')) {
+    if (existingInp.value !== state.tplPopoverQuery) existingInp.value = state.tplPopoverQuery;
+    renderTplPopoverResults();
+    return;
+  }
   pop.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
-      <span style="font-size:12px;font-weight:700;color:var(--text-muted);">共享 Prompt 模板 (${prompts.length})</span>
+      <span id="tplPopoverCount" style="font-size:12px;font-weight:700;color:var(--text-muted);">共享 Prompt 模板</span>
       <button type="button" class="btn btn-primary btn-xs" data-action="new-prompt-tpl">${ico('plus', 'ico-xs')} 新增</button>
     </div>
-    <div class="search-box" style="margin-bottom:8px;height:34px;">
+    <div class="search-box" style="margin-bottom:8px;min-height:36px;">
       ${ico('search', 'ico-xs')}
       <input id="tplPopoverSearch" type="search" value="${escapeHtml(state.tplPopoverQuery)}" placeholder="搜索模板标题或内容..." autocomplete="off" />
     </div>
-    <div style="max-height:240px;overflow-y:auto;">
-      ${prompts.length
-        ? prompts.map((p) => `
-            <button type="button" class="policy-opt-card" data-action="insert-prompt" data-text="${escapeHtml(p.text || '')}">
-              <div class="policy-opt-body">
-                <div class="policy-opt-title">${escapeHtml(p.title || p.label || '模板')}</div>
-                <div class="policy-opt-desc">${escapeHtml(String(p.text || '').slice(0, 120))}</div>
-              </div>
-            </button>
-          `).join('')
-        : '<div class="empty-hint">暂无匹配模板</div>'}
-    </div>
+    <div id="tplPopoverList" style="max-height:240px;overflow-y:auto;"></div>
   `;
   const inp = pop.querySelector('#tplPopoverSearch');
   if (inp) {
     inp.addEventListener('input', () => {
       state.tplPopoverQuery = inp.value;
-      const pos = inp.selectionStart ?? inp.value.length;
-      renderTplPopoverBody();
-      const next = $('tplPopover')?.querySelector('#tplPopoverSearch');
-      if (next) {
-        next.focus();
-        try { next.setSelectionRange(pos, pos); } catch {}
-      }
+      renderTplPopoverResults();
     });
   }
+  renderTplPopoverResults();
 }
 
 function openTplPopover() {
@@ -1924,7 +2197,7 @@ function renderAtSkillPopover() {
 
   state.atSkillActiveIdx = Math.max(0, Math.min(state.atSkillActiveIdx, items.length - 1));
   pop.innerHTML = `
-    <div class="at-skill-head"><span>${escapeHtml(header)}</span><span class="muted">↑↓ 选择 · Enter 插入</span></div>
+    <div class="at-skill-head"><span>${escapeHtml(header)}</span><span class="muted">上下键选择 · Enter 插入</span></div>
     <div class="at-skill-list">
       ${items.map((item, idx) => {
         const active = idx === state.atSkillActiveIdx;
@@ -2093,28 +2366,31 @@ async function loadGitFileDiff(filePath) {
 async function openGitDiffModal(filePath) {
   const cwd = getActiveWorkspaceCwd();
   if (!cwd || !filePath) return;
-  openModal(`Git Diff · ${filePath.split('/').pop() || filePath}`, '<div class="empty-hint">正在加载完整文件 Diff...</div>');
+  const token = openModal(`Git Diff · ${filePath.split('/').pop() || filePath}`, '<div class="empty-hint">正在加载完整文件 Diff...</div>');
   let cached = state.gitDiffCache.get(filePath);
   if (!cached || cached === 'loading') {
     try {
       cached = await api(`api/workspace/git-diff?cwd=${encodeURIComponent(cwd)}&file=${encodeURIComponent(filePath)}`);
       state.gitDiffCache.set(filePath, cached);
     } catch (err) {
+      if (token !== state.modalRenderToken) return;
       $('modalBody').innerHTML = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
       return;
     }
   }
+  if (token !== state.modalRenderToken) return;
   const diffText = cached?.diff || '';
   $('modalBody').innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
       <span class="codex-card-mono" style="color:var(--text-muted);word-break:break-all;">${escapeHtml(filePath)}</span>
       <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap" aria-pressed="false">自动换行</button>
         <button type="button" class="btn btn-ghost btn-xs" id="gitModalCopyBtn">${ico('copy', 'ico-xs')} 复制 Diff</button>
         <button type="button" class="btn btn-primary btn-xs" id="gitModalMentionBtn">@引用文件</button>
       </div>
     </div>
     ${diffText
-      ? `<pre class="codex-diff-pre" style="max-height:66dvh;border-radius:11px;border:1px solid var(--border);">${renderDiffLinesHtml(diffText)}</pre>`
+      ? `<pre class="codex-diff-pre" style="max-height:66dvh;border-radius:11px;border:1px solid var(--border);">${renderDiffLinesHtml(diffText, { expanded: true })}</pre>`
       : '<div class="empty-hint">暂无可显示的文本 Diff</div>'}
   `;
   $('modalBody').querySelector('#gitModalCopyBtn')?.addEventListener('click', () => copyToClipboard(diffText));
@@ -2154,7 +2430,7 @@ async function triggerAiReviewGitChanges() {
     autoResizeTextarea(inp);
     saveCurrentDraft();
     inp.focus();
-    if (window.innerWidth <= 1024 && state.rightOpen) setRightPaneOpen(false);
+    if (isRightOverlayMode() && state.rightOpen) setRightPaneOpen(false);
     showToast('已载入 Git 变更审查指令，按回车或点发送即可开始审查');
     sfx.command();
   }
@@ -2165,10 +2441,16 @@ function setRightPaneOpen(open, tab = null) {
   state.rightOpen = Boolean(open);
   if (tab) state.rightTab = tab;
   const pane = $('rightPane');
+  if (state.rightOpen && isSidebarOverlayMode() && $('sidebar')?.classList.contains('open')) {
+    $('sidebar').classList.remove('open');
+  }
   pane.classList.toggle('collapsed', !state.rightOpen);
   $('toggleRightBtn')?.classList.toggle('active', state.rightOpen);
-  if (window.innerWidth <= 1024) {
-    $('mobileBackdrop').classList.toggle('hidden', !state.rightOpen);
+  if (isRightOverlayMode()) {
+    const sidebarStillOpen = isSidebarOverlayMode() && $('sidebar')?.classList.contains('open');
+    $('mobileBackdrop').classList.toggle('hidden', !state.rightOpen && !sidebarStillOpen);
+  } else if (!$('sidebar')?.classList.contains('open')) {
+    $('mobileBackdrop').classList.add('hidden');
   }
   updateRightTabActiveUi();
   if (state.rightOpen) {
@@ -2212,15 +2494,57 @@ function updateRightTabActiveUi() {
   syncSlidingTabs();
 }
 
+function renderFilesListHtml() {
+  const cwd = state.fileTreeCwd || state.currentThread?.cwd || state.workspaces.defaultCwd || '';
+  const parentPath = cwd && cwd !== '/' ? cwd.replace(/\/+$/, '').split('/').slice(0, -1).join('/') || '/' : '';
+  const list = state.fileFuzzyResults || state.fileTreeItems;
+  return `
+    <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);word-break:break-all;margin-bottom:8px;">${escapeHtml(cwd || '未选择目录')}</div>
+    ${parentPath && !state.fileFuzzyResults ? `
+      <button type="button" class="tool-row-card" style="width:100%;text-align:left;" data-action="open-dir" data-path="${escapeHtml(parentPath)}">
+        ${ico('arrowLeft', 'ico-xs')} <span class="tool-row-name">.. 返回上级目录</span>
+      </button>
+    ` : ''}
+    ${list.length
+      ? list.map((f) => {
+          const isDir = f.type === 'dir' || f.isDir;
+          const fp = f.path || (cwd ? `${cwd.replace(/\/$/, '')}/${f.name}` : f.name);
+          const name = f.name || fp.split('/').pop() || fp;
+          return `
+            <div class="tool-row-card">
+              <button type="button" style="flex:1;min-width:0;display:flex;align-items:center;gap:7px;text-align:left;" data-action="${isDir ? 'open-dir' : 'preview-file'}" data-path="${escapeHtml(fp)}">
+                ${ico(isDir ? 'folder' : 'fileText', 'ico-sm')}
+                <span class="tool-row-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(name)}</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(`@${fp} `)}" title="引用到输入框">@引用</button>
+            </div>
+          `;
+        }).join('')
+      : '<div class="empty-hint">目录为空或未找到匹配文件</div>'}
+  `;
+}
+
 function renderRightPane() {
   const body = $('rightBody');
   if (!body) return;
 
   if (state.rightTab === 'files') {
-    const cwd = state.fileTreeCwd || state.currentThread?.cwd || state.workspaces.defaultCwd || '';
-    const parentPath = cwd && cwd !== '/' ? cwd.replace(/\/+$/, '').split('/').slice(0, -1).join('/') || '/' : '';
-    const list = state.fileFuzzyResults || state.fileTreeItems;
     const gitDirtyCount = state.gitStatus?.isGitRepo ? (state.gitStatus.files?.length || 0) : 0;
+    const existingFuzzy = body.querySelector('#fileFuzzyInput');
+    const existingList = body.querySelector('#fileTreeResultsContainer');
+    if (existingFuzzy && existingList) {
+      const gitBtn = body.querySelector('[data-action="open-git-inspector"]');
+      if (gitBtn) {
+        gitBtn.classList.toggle('is-git-dirty', gitDirtyCount > 0);
+        gitBtn.innerHTML = `${ico('gitBranch', 'ico-xs')} Git 变更${gitDirtyCount > 0 ? ` (${gitDirtyCount})` : ''}`;
+      }
+      const hiddenBtn = body.querySelector('[data-action="toggle-hidden-files"]');
+      if (hiddenBtn) hiddenBtn.textContent = state.fileTreeShowHidden ? '隐藏点文件' : '显示隐藏';
+      if (existingFuzzy.value !== state.fileFuzzyQuery) existingFuzzy.value = state.fileFuzzyQuery;
+      existingList.innerHTML = renderFilesListHtml();
+      return;
+    }
+
     body.innerHTML = `
       <div class="inspector-section">
         <div class="inspector-section-head">
@@ -2232,30 +2556,9 @@ function renderRightPane() {
           </div>
         </div>
         <div class="global-search-form" style="margin-bottom:8px;">
-          <input id="fileFuzzyInput" class="global-search-input" style="min-height:36px;font-size:14px;" type="search" value="${escapeHtml(state.fileFuzzyQuery)}" placeholder="模糊查找工作区文件..." />
+          <input id="fileFuzzyInput" class="global-search-input" style="min-height:36px;" type="search" value="${escapeHtml(state.fileFuzzyQuery)}" placeholder="模糊查找工作区文件..." />
         </div>
-        <div style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);word-break:break-all;margin-bottom:8px;">${escapeHtml(cwd || '未选择目录')}</div>
-        ${parentPath && !state.fileFuzzyResults ? `
-          <button type="button" class="tool-row-card" style="width:100%;text-align:left;" data-action="open-dir" data-path="${escapeHtml(parentPath)}">
-            ${ico('arrowLeft', 'ico-xs')} <span class="tool-row-name">.. 返回上级目录</span>
-          </button>
-        ` : ''}
-        ${list.length
-          ? list.map((f) => {
-              const isDir = f.type === 'dir' || f.isDir;
-              const fp = f.path || (cwd ? `${cwd.replace(/\/$/, '')}/${f.name}` : f.name);
-              const name = f.name || fp.split('/').pop() || fp;
-              return `
-                <div class="tool-row-card">
-                  <button type="button" style="flex:1;min-width:0;display:flex;align-items:center;gap:7px;text-align:left;" data-action="${isDir ? 'open-dir' : 'preview-file'}" data-path="${escapeHtml(fp)}">
-                    ${ico(isDir ? 'folder' : 'fileText', 'ico-sm')}
-                    <span class="tool-row-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(name)}</span>
-                  </button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(`@${fp} `)}" title="引用到输入框">@引用</button>
-                </div>
-              `;
-            }).join('')
-          : '<div class="empty-hint">目录为空或未找到匹配文件</div>'}
+        <div id="fileTreeResultsContainer">${renderFilesListHtml()}</div>
       </div>
     `;
     const fuzzyEl = body.querySelector('#fileFuzzyInput');
@@ -2285,23 +2588,34 @@ function renderRightPane() {
       `;
       return;
     }
-    body.innerHTML = renderToolsTabHtml({
+    const toolsPayload = {
       skills: getMergedSkillsList(),
       mcpServers: state.mcpServers,
       workbench: state.workbench,
       toolsQuery: state.toolsQuery,
       favSkills: state.favSkills,
-    });
+    };
+    const existingInp = body.querySelector('#toolsSearchInput');
+    const existingRes = body.querySelector('#toolsTabResults');
+    if (existingInp && existingRes) {
+      if (existingInp.value !== state.toolsQuery) existingInp.value = state.toolsQuery;
+      existingRes.innerHTML = renderToolsTabResultsHtml(toolsPayload);
+      return;
+    }
+    body.innerHTML = renderToolsTabHtml(toolsPayload);
     const toolsSearchEl = body.querySelector('#toolsSearchInput');
     if (toolsSearchEl) {
       toolsSearchEl.addEventListener('input', () => {
         state.toolsQuery = toolsSearchEl.value;
-        const pos = toolsSearchEl.selectionStart ?? toolsSearchEl.value.length;
-        renderRightPane();
-        const nextInp = $('rightBody')?.querySelector('#toolsSearchInput');
-        if (nextInp) {
-          nextInp.focus();
-          try { nextInp.setSelectionRange(pos, pos); } catch {}
+        const resEl = $('rightBody')?.querySelector('#toolsTabResults');
+        if (resEl) {
+          resEl.innerHTML = renderToolsTabResultsHtml({
+            skills: getMergedSkillsList(),
+            mcpServers: state.mcpServers,
+            workbench: state.workbench,
+            toolsQuery: state.toolsQuery,
+            favSkills: state.favSkills,
+          });
         }
       });
     }
@@ -2317,6 +2631,8 @@ function renderRightPane() {
       liveDiff: tid ? state.liveDiffByThread.get(tid) : null,
       livePlan: tid ? state.livePlanByThread.get(tid) : null,
       liveTokenUsage: tid ? state.liveTokensByThread.get(tid) : null,
+      expandedMap: state.expandedCards,
+      expandedDiffs: state.expandedDiffs,
       gitState: {
         gitStatus: state.gitStatus,
         gitLoading: state.gitLoading,
@@ -2356,6 +2672,8 @@ function renderRightPane() {
             const checked = state.btwSelectedIds.has(id);
             const running = e.status === 'running' || e.status === 'streaming';
             const copyText = `问：${e.question || ''}\n\n答：${e.answer || ''}`.trim();
+            const cKey = registerCopyPayload(copyText);
+            const cAttr = cKey ? `data-copy-key="${escapeHtml(cKey)}"` : `data-text="${escapeHtml(copyText)}"`;
             return `
               <div class="inspector-section btw-entry-card${running ? ' is-running' : ''}" data-btw-id="${escapeHtml(id)}">
                 <div class="inspector-section-head" style="margin-bottom:6px;">
@@ -2370,7 +2688,7 @@ function renderRightPane() {
                   ${e.answer ? renderMarkdown(e.answer) : (running ? '<span class="muted">Codex 正在旁路思考...</span>' : (e.error ? `<span style="color:var(--danger);">${escapeHtml(e.error)}</span>` : '<span class="muted">等待回复</span>'))}
                 </div>
                 <div class="btw-entry-foot">
-                  <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(copyText)}">${ico('copy', 'ico-xs')} 复制</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" ${cAttr}>${ico('copy', 'ico-xs')} 复制</button>
                   <button type="button" class="btn btn-ghost btn-xs" data-action="btw-merge-one" data-btw-id="${escapeHtml(id)}">${ico('cornerDownRight', 'ico-xs')} 填入输入框</button>
                   <button type="button" class="btn btn-primary btn-xs" data-action="btw-merge-send-one" data-btw-id="${escapeHtml(id)}">${ico('send', 'ico-xs')} 直接发入主线</button>
                 </div>
@@ -2393,7 +2711,8 @@ async function loadConfig() {
     renderConnModePill();
   }
   const prefs = state.config.uiPrefs || {};
-  const savedPal = localStorage.getItem('codexlan_palette') || prefs.palette || (PALETTES.some((p) => p.id === prefs.theme) ? prefs.theme : 'obsidian');
+  const rawPal = localStorage.getItem('codexlan_palette') || prefs.palette || prefs.theme || 'obsidian';
+  const savedPal = PALETTES.some((p) => p.id === rawPal) ? rawPal : 'obsidian';
   const savedStyle = localStorage.getItem('codexlan_style') || prefs.uiStyle || prefs.style || 'pokespire';
   const savedMotion = localStorage.getItem('codexlan_motion') || prefs.motionTier || 'flagship';
   const savedZoom = Number(localStorage.getItem('codexlan_zoom') || prefs.fontZoom || 100);
@@ -2415,7 +2734,7 @@ async function loadThreads() {
   const res = await api(`api/threads?archived=${archived}&limit=100`);
   state.threads = Array.isArray(res.threads) ? res.threads : [];
   if (Array.isArray(res.pendingApprovals)) {
-    state.pendingApprovals = res.pendingApprovals;
+    state.pendingApprovals = filterResolvedApprovals(res.pendingApprovals);
     renderApprovalBanner();
   }
   renderSidebar();
@@ -2506,6 +2825,7 @@ async function runFuzzyFileSearch(q) {
   const cwd = state.fileTreeCwd || state.currentThread?.cwd || state.workspaces.defaultCwd || '';
   try {
     const res = await api(`api/workspace/fuzzy?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(trimmed)}`);
+    if (state.fileFuzzyQuery.trim() !== trimmed) return;
     const raw = res.files || res.results || res.matches || [];
     state.fileFuzzyResults = raw.map((r) => (typeof r === 'string' ? { path: r, name: r.split('/').pop(), type: 'file' } : r));
     renderRightPane();
@@ -2514,27 +2834,62 @@ async function runFuzzyFileSearch(q) {
 
 async function openThread(threadId, opts = {}) {
   if (!threadId) return;
-  const switching = state.currentThreadId !== threadId;
+  const seq = ++state.openThreadSeq;
+  const prevThreadId = state.currentThreadId;
+  const prevThread = state.currentThread;
+  const switching = prevThreadId !== threadId;
   if (switching) {
     saveCurrentDraft();
     state.visibleTurnLimit = 24;
     state.btwClearConfirm = false;
+    state.btwEntries = [];
     state.btwSelectedIds.clear();
+    syncBtwTriggerUi();
     state.composerMentions = [];
     state.draftTitle = '';
+    state.optimisticUserTurn = null;
+    state.currentThread = null;
     if (state.chatSearchOpen) toggleChatSearch(false);
   }
   state.currentThreadId = threadId;
   state.isNearBottom = switching ? true : state.isNearBottom;
   if (switching) state.planBannerExpanded = false;
   closeAllPopovers();
-  if (window.innerWidth <= 1024 && !opts.silent) closeMobileSidebar();
+  if (isSidebarOverlayMode() && !opts.silent) closeMobileSidebar();
   renderSidebar();
   renderDraftBanner();
+  if (switching) {
+    renderTopbar();
+    renderChatCanvas(false, { skipSearchHighlight: true });
+    if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
+  }
   try {
     const res = await api(`api/threads/${encodeURIComponent(threadId)}`);
-    if (state.currentThreadId !== threadId) return;
+    if (seq !== state.openThreadSeq || state.currentThreadId !== threadId) return;
     state.currentThread = res.thread || null;
+    if (state.optimisticUserTurn?.threadId === threadId) {
+      state.optimisticUserTurn = null;
+    }
+
+    // Reconcile streamingByThread to avoid ghost state
+    if (!isThreadRunning(state.currentThread)) {
+      state.streamingByThread.delete(threadId);
+      state.turnStartedAtByThread.delete(threadId);
+    } else {
+      const stMap = state.streamingByThread.get(threadId);
+      if (stMap && Array.isArray(state.currentThread?.turns)) {
+        const terminalStatuses = new Set(['completed', 'failed', 'error', 'cancelled', 'interrupted']);
+        for (const turn of state.currentThread.turns) {
+          for (const it of turn.items || []) {
+            if (it?.id && stMap[it.id] && terminalStatuses.has(String(it.status || '').toLowerCase())) {
+              delete stMap[it.id];
+            }
+          }
+        }
+        if (Object.keys(stMap).length === 0) state.streamingByThread.delete(threadId);
+      }
+    }
+
     if (state.currentThread?.diff) state.liveDiffByThread.set(threadId, state.currentThread.diff);
     if (state.currentThread?.plan) state.livePlanByThread.set(threadId, state.currentThread.plan);
     if (state.currentThread?.tokenUsage) state.liveTokensByThread.set(threadId, state.currentThread.tokenUsage);
@@ -2555,14 +2910,22 @@ async function openThread(threadId, opts = {}) {
       triggerStagePush($('chatInner'));
     }
     if (state.rightOpen) {
-      if (state.rightTab === 'btw') loadBtwEntries();
-      else if (state.rightTab === 'files') loadWorkspaceTree(state.currentThread?.cwd);
+      if (state.rightTab === 'btw') {
+        if (!switching) loadBtwEntries();
+      } else if (state.rightTab === 'files') loadWorkspaceTree(state.currentThread?.cwd);
       else if (state.rightTab === 'inspector') {
-        loadGitStatus({ force: false });
+        if (!switching) loadGitStatus({ force: false });
         renderRightPane();
       } else renderRightPane();
     }
   } catch (err) {
+    if (seq === state.openThreadSeq && switching) {
+      state.currentThreadId = prevThreadId;
+      state.currentThread = prevThread;
+      renderSidebar();
+      renderTopbar();
+      renderChatCanvas(false);
+    }
     if (!opts.silent) showToast(`加载线程失败：${err.message}`, true);
   }
 }
@@ -2605,6 +2968,7 @@ async function loadBtwEntries() {
 
 // --- Turn Actions (Start / Steer / Queue / Interrupt / Fork / Compact / Revert / Review) ---
 async function sendPrompt() {
+  if (state.sendingPrompt) return;
   const input = $('promptInput');
   const rawText = input.value.trim();
   if (!rawText && !state.attachments.length) return;
@@ -2619,81 +2983,113 @@ async function sendPrompt() {
     return;
   }
 
-  let tid = state.currentThreadId;
-  const wasDraft = !tid;
-  if (!tid) {
-    try {
-      const targetCwd = state.draftCwd || state.workspaces.defaultCwd || undefined;
-      const draftTitle = state.draftTitle || state.pendingHandoff?.title || undefined;
-      const created = await api('api/threads', {
-        method: 'POST',
-        body: {
-          cwd: targetCwd,
-          title: draftTitle,
-          model: state.selectedModel || undefined,
-          reasoningEffort: state.selectedEffort,
-          sandbox: state.selectedSandbox,
-          approvalPolicy: state.selectedApproval,
-        },
-      });
-      tid = created.thread?.id;
-      if (!tid) throw new Error('未能创建线程');
-      clearCurrentDraft(null);
-      state.pendingHandoff = null;
-      state.draftCwd = '';
-      state.draftTitle = '';
-      renderDraftBanner();
-      renderHandoffBanner();
-      await loadThreads();
-      await openThread(tid, { silent: true });
-    } catch (err) {
-      showToast(`新建线程失败：${err.message}`, true);
-      sfx.error();
-      return;
-    }
-  }
-
-  const running = isThreadRunning(state.currentThread) || isThreadRunning(getThreadById(tid));
-  const mode = running ? (state.config?.runningSendPolicy || 'steer') : 'start';
-  const activeMentions = state.composerMentions
-    .filter((m) => m && m.path && (!m.relPath || rawText.includes(`@${m.relPath}`)))
-    .map((m) => ({ type: 'mention', name: m.name, path: m.path }));
-  const payload = {
-    text: rawText,
-    attachments: state.attachments.map((a) => ({ ...a })),
-    ...(activeMentions.length ? { mentions: activeMentions } : {}),
-    mode,
-    model: state.selectedModel || undefined,
-    reasoningEffort: state.selectedEffort,
-    sandbox: state.selectedSandbox,
-    approvalPolicy: state.selectedApproval,
-  };
-
-  input.value = '';
-  autoResizeTextarea(input);
-  clearCurrentDraft(wasDraft ? null : tid);
-  state.attachments = [];
-  state.composerMentions = [];
-  closeAtSkillPopover();
-  renderAttachmentsStrip();
-  sfx.send();
+  state.sendingPrompt = true;
+  const prevAttachments = state.attachments.map((a) => ({ ...a }));
+  const prevMentions = state.composerMentions.map((m) => ({ ...m }));
 
   try {
-    const res = await api(`api/threads/${encodeURIComponent(tid)}/turns`, {
-      method: 'POST',
-      body: payload,
-    });
-    if (res.action === 'queued') {
-      showToast(`已加入队列（第 ${res.queuedCount || 1} 条），本轮结束后自动发送`);
-    } else if (res.action === 'steered') {
-      showToast('已立即插话引导当前轮次');
+    let tid = state.currentThreadId;
+    const wasDraft = !tid;
+    if (!tid) {
+      try {
+        const targetCwd = state.draftCwd || state.workspaces.defaultCwd || undefined;
+        const draftTitle = state.draftTitle || state.pendingHandoff?.title || undefined;
+        const created = await api('api/threads', {
+          method: 'POST',
+          body: {
+            cwd: targetCwd,
+            title: draftTitle,
+            model: state.selectedModel || undefined,
+            reasoningEffort: state.selectedEffort,
+            sandbox: state.selectedSandbox,
+            approvalPolicy: state.selectedApproval,
+          },
+        });
+        tid = created.thread?.id;
+        if (!tid) throw new Error('未能创建线程');
+        clearCurrentDraft(null);
+        state.pendingHandoff = null;
+        state.draftCwd = '';
+        state.draftTitle = '';
+        renderDraftBanner();
+        renderHandoffBanner();
+        await loadThreads();
+        await openThread(tid, { silent: true });
+      } catch (err) {
+        showToast(`新建线程失败：${err.message}`, true);
+        sfx.error();
+        return;
+      }
     }
-    await openThread(tid, { silent: true });
-  } catch (err) {
-    input.value = rawText;
+
+    const running = isThreadRunning(state.currentThread) || isThreadRunning(getThreadById(tid));
+    const mode = running ? (state.config?.runningSendPolicy || 'steer') : 'start';
+    const activeMentions = prevMentions
+      .filter((m) => m && m.path && (!m.relPath || rawText.includes(`@${m.relPath}`)))
+      .map((m) => ({ type: 'mention', name: m.name, path: m.path }));
+    const payload = {
+      text: rawText,
+      attachments: prevAttachments,
+      ...(activeMentions.length ? { mentions: activeMentions } : {}),
+      mode,
+      model: state.selectedModel || undefined,
+      reasoningEffort: state.selectedEffort,
+      sandbox: state.selectedSandbox,
+      approvalPolicy: state.selectedApproval,
+    };
+
+    input.value = '';
     autoResizeTextarea(input);
-    showToast(`发送失败：${err.message}`, true);
-    sfx.error();
+    clearCurrentDraft(wasDraft ? null : tid);
+    state.attachments = [];
+    state.composerMentions = [];
+    closeAtSkillPopover();
+    renderAttachmentsStrip();
+    sfx.send();
+
+    // Optimistic user bubble while posting (for start / steer modes)
+    if (mode !== 'queue' && state.currentThreadId === tid && state.currentThread) {
+      state.optimisticUserTurn = {
+        threadId: tid,
+        text: rawText,
+        attachments: prevAttachments,
+        createdAt: Date.now(),
+      };
+      renderChatCanvas(true, { skipSearchHighlight: true });
+    }
+
+    try {
+      const res = await api(`api/threads/${encodeURIComponent(tid)}/turns`, {
+        method: 'POST',
+        body: payload,
+      });
+      if (state.optimisticUserTurn?.threadId === tid) {
+        state.optimisticUserTurn = null;
+      }
+      if (res.action === 'queued') {
+        showToast(`已加入队列（第 ${res.queuedCount || 1} 条），本轮结束后自动发送`);
+      } else if (res.action === 'steered') {
+        showToast('已立即插话引导当前轮次');
+      }
+      if (state.currentThreadId === tid) {
+        await openThread(tid, { silent: true });
+      }
+    } catch (err) {
+      if (state.optimisticUserTurn?.threadId === tid) {
+        state.optimisticUserTurn = null;
+        if (state.currentThreadId === tid) renderChatCanvas(false);
+      }
+      input.value = rawText;
+      autoResizeTextarea(input);
+      state.attachments = prevAttachments;
+      state.composerMentions = prevMentions;
+      renderAttachmentsStrip();
+      saveCurrentDraft();
+      showToast(`发送失败：${err.message}`, true);
+      sfx.error();
+    }
+  } finally {
+    state.sendingPrompt = false;
   }
 }
 
@@ -2762,21 +3158,34 @@ async function doForkThread(lastTurnId = null) {
   }
 }
 
+function clearThreadLiveCaches(tid) {
+  if (!tid) return;
+  state.streamingByThread.delete(tid);
+  state.liveDiffByThread.delete(tid);
+  state.livePlanByThread.delete(tid);
+  state.liveTokensByThread.delete(tid);
+  state.turnStartedAtByThread.delete(tid);
+}
+
 async function doCompactThread() {
-  if (!state.currentThreadId) return;
+  const tid = state.currentThreadId;
+  if (!tid) return;
   try {
     showToast('正在压缩上下文...');
-    await api(`api/threads/${encodeURIComponent(state.currentThreadId)}/compact`, { method: 'POST' });
+    await api(`api/threads/${encodeURIComponent(tid)}/compact`, { method: 'POST' });
     showToast('上下文已压缩');
     sfx.success();
-    await openThread(state.currentThreadId, { silent: true });
+    if (state.currentThreadId === tid) {
+      await openThread(tid, { silent: true });
+    }
   } catch (err) {
     showToast(`压缩失败：${err.message}`, true);
   }
 }
 
 async function doRevertThread(beforeTurnId = null) {
-  if (!state.currentThreadId) return;
+  const tid = state.currentThreadId;
+  if (!tid) return;
   const isTargeted = Boolean(beforeTurnId);
   openConfirmModal({
     title: isTargeted ? '回滚至此轮之前 (Revert)' : '撤回最后一轮 (Revert)',
@@ -2787,14 +3196,17 @@ async function doRevertThread(beforeTurnId = null) {
     danger: isTargeted,
     onConfirm: async () => {
       try {
-        await api(`api/threads/${encodeURIComponent(state.currentThreadId)}/revert`, {
+        await api(`api/threads/${encodeURIComponent(tid)}/revert`, {
           method: 'POST',
           body: isTargeted ? { beforeTurnId } : { numTurns: 1 },
         });
+        clearThreadLiveCaches(tid);
         showToast(isTargeted ? '已回滚至目标轮次之前' : '已撤回上一轮');
         sfx.success();
-        await openThread(state.currentThreadId, { silent: true });
-        loadGitStatus({ force: true });
+        if (state.currentThreadId === tid) {
+          await openThread(tid, { silent: true });
+          loadGitStatus({ force: true });
+        }
       } catch (err) {
         showToast(`回滚失败：${err.message}`, true);
       }
@@ -2816,26 +3228,48 @@ async function doReviewThread(instructions = '') {
   }
 }
 
-async function persistThreadSetting(patch) {
-  if (!state.currentThreadId) return;
+async function persistThreadSetting(patch, prevSnap = null) {
+  const tid = state.currentThreadId;
+  if (!tid) return;
+  const snap = prevSnap || {
+    model: state.currentThread?.model ?? state.selectedModel,
+    effort: state.currentThread?.reasoningEffort ?? state.currentThread?.effort ?? state.selectedEffort,
+    sandbox: state.currentThread?.sandbox ?? state.selectedSandbox,
+    approval: state.currentThread?.approvalPolicy ?? state.selectedApproval,
+  };
   try {
-    const res = await api(`api/threads/${encodeURIComponent(state.currentThreadId)}`, {
+    const res = await api(`api/threads/${encodeURIComponent(tid)}`, {
       method: 'PATCH',
       body: patch,
     });
     if (res.thread) {
-      state.currentThread = { ...(state.currentThread || {}), ...res.thread };
-      const idx = state.threads.findIndex((t) => t.id === state.currentThreadId);
+      if (state.currentThreadId === tid) {
+        state.currentThread = { ...(state.currentThread || {}), ...res.thread };
+      }
+      const idx = state.threads.findIndex((t) => t.id === tid);
       if (idx >= 0) state.threads[idx] = { ...state.threads[idx], ...res.thread };
     }
     renderTopbar();
     renderSidebar();
-  } catch {}
+  } catch (err) {
+    if (state.currentThreadId === tid) {
+      if ('model' in patch) state.selectedModel = snap.model;
+      if ('reasoningEffort' in patch) state.selectedEffort = snap.effort;
+      if ('sandbox' in patch) state.selectedSandbox = snap.sandbox;
+      if ('approvalPolicy' in patch) state.selectedApproval = snap.approval;
+      renderComposerControls();
+      renderTopbar();
+    }
+    showToast(`保存线程设置失败：${err.message}`, true);
+    sfx.error();
+  }
 }
 
 // --- Approval & User Input Response ---
 async function respondApproval(reqId, decision) {
-  const req = state.pendingApprovals.find((a) => String(a.requestId) === String(reqId));
+  const rid = String(reqId);
+  if (state.inFlightApprovals.has(rid)) return;
+  const req = state.pendingApprovals.find((a) => String(a.requestId) === rid);
   let body = { decision };
   if (req?.kind === 'permissions_approval') {
     body = decision === 'decline'
@@ -2844,48 +3278,63 @@ async function respondApproval(reqId, decision) {
   } else if (req?.kind === 'mcp_elicitation') {
     body = { result: { action: decision === 'accept' ? 'accept' : 'decline' } };
   }
+  state.inFlightApprovals.add(rid);
+  renderApprovalBanner();
   try {
-    await api(`api/approvals/${encodeURIComponent(reqId)}`, { method: 'POST', body });
-    state.pendingApprovals = state.pendingApprovals.filter((a) => String(a.requestId) !== String(reqId));
-    renderApprovalBanner();
-    renderSidebar();
+    await api(`api/approvals/${encodeURIComponent(rid)}`, { method: 'POST', body });
+    state.recentlyResolvedApprovals.set(rid, Date.now() + 10000);
+    state.pendingApprovals = state.pendingApprovals.filter((a) => String(a.requestId) !== rid);
+    state.questionDrafts.delete(rid);
     showToast(decision === 'decline' || decision === 'cancel' ? '已拒绝该请求' : '已批准并继续执行');
     sfx.success();
   } catch (err) {
     showToast(`审批提交失败：${err.message}`, true);
     sfx.error();
+  } finally {
+    state.inFlightApprovals.delete(rid);
+    renderApprovalBanner();
+    renderSidebar();
   }
 }
 
 async function submitUserInputApproval(reqId) {
-  const req = state.pendingApprovals.find((a) => String(a.requestId) === String(reqId));
+  const rid = String(reqId);
+  if (state.inFlightApprovals.has(rid)) return;
+  const req = state.pendingApprovals.find((a) => String(a.requestId) === rid);
   if (!req) return;
   const questions = Array.isArray(req.params?.questions) ? req.params.questions : [];
-  const draft = state.questionDrafts.get(String(reqId)) || {};
+  const draft = state.questionDrafts.get(rid) || {};
   const answers = {};
   for (let i = 0; i < questions.length; i++) {
     const q = questions[i];
-    const qId = q.id || `q_${i}`;
-    const inputEl = document.querySelector(`[data-q-input="${CSS.escape(`${reqId}::${qId}`)}"]`);
-    const typed = inputEl ? inputEl.value.trim() : '';
-    const picked = draft[qId] ? Array.from(draft[qId]) : [];
+    const qId = String(q.id || `q_${i}`);
+    const inputEl = document.querySelector(`[data-q-input="${CSS.escape(`${rid}::${qId}`)}"]`);
+    const qEntry = draft[qId];
+    const typed = (inputEl ? inputEl.value : (qEntry?.text || '')).trim();
+    const selSet = qEntry instanceof Set ? qEntry : (qEntry?.selected instanceof Set ? qEntry.selected : null);
+    const picked = selSet ? Array.from(selSet) : [];
     const vals = typed ? [...picked, typed] : picked;
     answers[qId] = { answers: vals.length ? vals : [''] };
   }
+  state.inFlightApprovals.add(rid);
+  renderApprovalBanner();
   try {
-    await api(`api/approvals/${encodeURIComponent(reqId)}`, {
+    await api(`api/approvals/${encodeURIComponent(rid)}`, {
       method: 'POST',
       body: { answers },
     });
-    state.pendingApprovals = state.pendingApprovals.filter((a) => String(a.requestId) !== String(reqId));
-    state.questionDrafts.delete(String(reqId));
-    renderApprovalBanner();
-    renderSidebar();
+    state.recentlyResolvedApprovals.set(rid, Date.now() + 10000);
+    state.pendingApprovals = state.pendingApprovals.filter((a) => String(a.requestId) !== rid);
+    state.questionDrafts.delete(rid);
     showToast('已提交回答');
     sfx.success();
   } catch (err) {
     showToast(`提交失败：${err.message}`, true);
     sfx.error();
+  } finally {
+    state.inFlightApprovals.delete(rid);
+    renderApprovalBanner();
+    renderSidebar();
   }
 }
 
@@ -2923,15 +3372,25 @@ async function handleFilesUpload(fileList) {
 }
 
 // --- BTW Side-Questions ---
+function scheduleBtwRender() {
+  if (state.btwRenderTimer) return;
+  state.btwRenderTimer = setTimeout(() => {
+    state.btwRenderTimer = 0;
+    syncBtwTriggerUi();
+    if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
+  }, 90);
+}
+
 async function sendBtwQuestion() {
   const inp = $('btwPanelInput');
   const q = inp.value.trim();
-  if (!q || !state.currentThreadId) return;
+  const tid = state.currentThreadId;
+  if (!q || !tid) return;
   inp.value = '';
   autoResizeTextarea(inp);
   sfx.send();
   try {
-    const res = await api(`api/threads/${encodeURIComponent(state.currentThreadId)}/btw/ask`, {
+    const res = await api(`api/threads/${encodeURIComponent(tid)}/btw/ask`, {
       method: 'POST',
       body: {
         question: q,
@@ -2940,12 +3399,17 @@ async function sendBtwQuestion() {
         cwd: state.currentThread?.cwd || undefined,
       },
     });
+    if (state.currentThreadId !== tid) return;
     if (res.entry) {
       state.btwEntries = [...state.btwEntries.filter((e) => (e.id || e.btwId) !== (res.entry.id || res.entry.btwId)), res.entry];
       syncBtwTriggerUi();
-      renderRightPane();
+      if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
     }
   } catch (err) {
+    if (state.currentThreadId === tid && inp) {
+      inp.value = q;
+      autoResizeTextarea(inp);
+    }
     showToast(`旁路提问失败：${err.message}`, true);
     sfx.error();
   }
@@ -2991,31 +3455,145 @@ async function mergeBtwToMain(btwIds = null, sendToMain = false) {
   }
 }
 
-// --- Global FTS5 Search Modal, New Thread Modal, Changelog Modal, Settings Modal ---
+// --- Global Cmd+K Universal Command Palette (> commands, @ files, #/default FTS5 threads) ---
+function getCommandPaletteActions() {
+  const hasThread = Boolean(state.currentThreadId);
+  return [
+    { id: 'new-thread', title: '新建线程 / 切换工作区', sub: '进入轻量草稿模式', icon: 'plus', run: () => openNewThreadModal() },
+    { id: 'cmd-fork', title: '/fork · 分叉当前线程', sub: '从此线程创建独立分支', icon: 'gitBranch', disabled: !hasThread, run: () => executeSlashCommand('/fork') },
+    { id: 'cmd-compact', title: '/compact · 压缩上下文', sub: '释放当前线程 Token 占用', icon: 'minimize2', disabled: !hasThread, run: () => executeSlashCommand('/compact') },
+    { id: 'cmd-review', title: '/review · 启动代码审查', sub: '运行 Codex 原生代码审查模式', icon: 'shieldCheck', disabled: !hasThread, run: () => executeSlashCommand('/review') },
+    { id: 'cmd-revert', title: '/revert · 撤回上一轮', sub: '回滚最后一轮对话上下文', icon: 'rotateCcw', disabled: !hasThread, run: () => executeSlashCommand('/revert') },
+    { id: 'cmd-btw', title: '/btw · 打开旁路提问面板', sub: '不污染主上下文的独立追问', icon: 'chat', run: () => executeSlashCommand('/btw') },
+    { id: 'cmd-diff', title: '/diff · 查看实时变更与 Git', sub: '打开右侧监视面板', icon: 'fileDiff', run: () => executeSlashCommand('/diff') },
+    { id: 'cmd-digest', title: '复盘沉淀 (Digest)', sub: '生成当前线程结构化 Markdown 复盘摘要', icon: 'fileText', disabled: !hasThread, run: () => openThreadDigestModal() },
+    { id: 'cmd-diag', title: '连接与性能诊断浮窗', sub: '查看服务内存、SSE 状态、DOM 与错误日志', icon: 'activity', run: () => openDiagnosticsModal() },
+    { id: 'cmd-settings', title: '工作台与外观设置', sub: '主题配色、网络路由、推送与设备管理', icon: 'settings', run: () => openSettingsModal() },
+    { id: 'cmd-git-refresh', title: '刷新工作区 Git 状态', sub: '立即重新检测未提交变更', icon: 'refresh', run: () => { loadGitStatus({ force: true }); showToast('已刷新 Git 状态'); } },
+  ];
+}
+
 function openGlobalSearchModal(initialQ = '') {
-  openModal(
-    '全局全文检索 (SQLite FTS5)',
+  const modalToken = openModal(
+    '万能指令与检索面板 (Cmd+K)',
     `
+      <div class="cmd-palette-modes">
+        <button type="button" class="filter-chip cmd-mode-chip" data-prefix=""># 线程全文</button>
+        <button type="button" class="filter-chip cmd-mode-chip" data-prefix=">">&gt; 执行指令</button>
+        <button type="button" class="filter-chip cmd-mode-chip" data-prefix="@">@ 工作区文件</button>
+      </div>
       <form id="globalSearchForm" class="global-search-form">
-        <input id="globalSearchInput" class="global-search-input" type="search" value="${escapeHtml(initialQ)}" placeholder="搜索全部历史线程标题、项目路径与正文内容..." autocomplete="off" />
+        <input id="globalSearchInput" class="global-search-input" type="search" value="${escapeHtml(initialQ)}" placeholder="输入关键词搜索线程，键入 > 运行指令，键入 @ 查找文件..." autocomplete="off" />
         <button type="submit" class="btn btn-primary btn-sm">${ico('search', 'ico-xs')} 搜索</button>
       </form>
       <div id="globalSearchResults" class="global-search-list">
-        <div class="empty-hint">输入关键词即时检索全部线程记录</div>
+        <div class="empty-hint">输入关键词即时检索，或点击上方前缀快速切换模式</div>
       </div>
     `,
     (body) => {
       const inp = body.querySelector('#globalSearchInput');
       const list = body.querySelector('#globalSearchResults');
-      const doSearch = async (qStr) => {
-        const q = String(qStr || '').trim();
+      let searchTimer = 0;
+      let reqSeq = 0;
+
+      const syncModeChips = (rawVal) => {
+        const s = String(rawVal || '').trimStart();
+        const mode = s.startsWith('>') ? '>' : (s.startsWith('@') ? '@' : '');
+        body.querySelectorAll('.cmd-mode-chip').forEach((chip) => {
+          chip.classList.toggle('active', chip.dataset.prefix === mode);
+        });
+      };
+
+      const doSearch = async (rawStr) => {
+        const mySeq = ++reqSeq;
+        const s = String(rawStr || '').trim();
+        syncModeChips(s);
+
+        // Mode 1: > Commands
+        if (s.startsWith('>')) {
+          const q = s.slice(1).trim().toLowerCase();
+          const actions = getCommandPaletteActions().filter((a) => !q || `${a.title} ${a.sub}`.toLowerCase().includes(q));
+          if (!actions.length) {
+            list.innerHTML = '<div class="empty-hint">未找到匹配的指令</div>';
+            return;
+          }
+          list.innerHTML = actions.map((a) => `
+            <button type="button" class="global-search-item${a.disabled ? ' is-disabled' : ''}" data-cmd-id="${escapeHtml(a.id)}"${a.disabled ? ' disabled' : ''}>
+              <div class="global-search-title" style="display:flex;align-items:center;gap:7px;">${ico(a.icon, 'ico-xs')}<span>${escapeHtml(a.title)}</span></div>
+              <div class="global-search-meta"><span>${escapeHtml(a.sub)}</span>${a.disabled ? '<span>需要先打开线程</span>' : ''}</div>
+            </button>
+          `).join('');
+          list.querySelectorAll('[data-cmd-id]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const hit = actions.find((x) => x.id === btn.dataset.cmdId);
+              if (!hit || hit.disabled) return;
+              closeModal();
+              hit.run();
+            });
+          });
+          return;
+        }
+
+        // Mode 2: @ Workspace Files
+        if (s.startsWith('@')) {
+          const q = s.slice(1).trim();
+          const cwd = getActiveWorkspaceCwd();
+          if (!cwd) {
+            list.innerHTML = '<div class="empty-hint">请先选择一个工作区或线程再搜索文件</div>';
+            return;
+          }
+          list.innerHTML = '<div class="empty-hint">正在搜索工作区文件...</div>';
+          try {
+            const res = await api(`api/workspace/fuzzy?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(q)}`);
+            if (mySeq !== reqSeq || modalToken !== state.modalRenderToken) return;
+            const raw = res.files || res.results || res.matches || [];
+            if (!raw.length) {
+              list.innerHTML = '<div class="empty-hint">未找到匹配的工作区文件</div>';
+              return;
+            }
+            const files = raw.slice(0, 30).map((r) => (typeof r === 'string'
+              ? { path: r, relPath: r, name: r.split('/').pop() }
+              : { path: r.path || r.relPath || r.name, relPath: r.relPath || r.name || r.path, name: r.name || (r.relPath || r.path || '').split('/').pop() }));
+            list.innerHTML = files.map((f) => `
+              <div class="global-search-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <button type="button" style="flex:1;min-width:0;text-align:left;" data-open-file="${escapeHtml(f.path)}">
+                  <div class="global-search-title codex-card-mono">${escapeHtml(f.relPath)}</div>
+                  <div class="global-search-meta"><span>${escapeHtml(f.path)}</span></div>
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs" data-cite-file="${escapeHtml(f.relPath)}">@引用</button>
+              </div>
+            `).join('');
+            list.querySelectorAll('[data-open-file]').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                const fp = btn.dataset.openFile;
+                closeModal();
+                openFilePreviewModal(fp);
+              });
+            });
+            list.querySelectorAll('[data-cite-file]').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                const rel = btn.dataset.citeFile;
+                closeModal();
+                insertTextIntoComposer(`@${rel} `);
+              });
+            });
+          } catch (err) {
+            if (mySeq !== reqSeq || modalToken !== state.modalRenderToken) return;
+            list.innerHTML = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
+          }
+          return;
+        }
+
+        // Mode 3: # or Default SQLite FTS5 Thread Search
+        const q = s.startsWith('#') ? s.slice(1).trim() : s;
         if (!q) {
-          list.innerHTML = '<div class="empty-hint">输入关键词即时检索全部线程记录</div>';
+          list.innerHTML = '<div class="empty-hint">输入关键词全文检索历史线程；键入 &gt; 运行快捷指令，键入 @ 查找工作区文件</div>';
           return;
         }
         list.innerHTML = '<div class="empty-hint">正在检索...</div>';
         try {
           const res = await api(`api/search?q=${encodeURIComponent(q)}&limit=30`);
+          if (mySeq !== reqSeq || modalToken !== state.modalRenderToken) return;
           const rows = res.results || [];
           if (!rows.length) {
             list.innerHTML = '<div class="empty-hint">未找到匹配结果</div>';
@@ -3039,17 +3617,233 @@ function openGlobalSearchModal(initialQ = '') {
             });
           });
         } catch (err) {
+          if (mySeq !== reqSeq || modalToken !== state.modalRenderToken) return;
           list.innerHTML = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
         }
       };
+
+      body.querySelectorAll('.cmd-mode-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const pref = chip.dataset.prefix || '';
+          const stripped = inp.value.replace(/^\s*[>@#]\s*/, '');
+          inp.value = pref ? `${pref} ${stripped}`.trimEnd() + (stripped ? '' : '') : stripped;
+          inp.focus();
+          doSearch(inp.value);
+          sfx.tap();
+        });
+      });
+
+      inp?.addEventListener('input', () => {
+        syncModeChips(inp.value);
+        clearTimeout(searchTimer);
+        const val = inp.value;
+        if (val.trimStart().startsWith('>')) {
+          doSearch(val);
+        } else {
+          searchTimer = setTimeout(() => doSearch(val), 200);
+        }
+      });
+
       body.querySelector('#globalSearchForm')?.addEventListener('submit', (e) => {
         e.preventDefault();
+        clearTimeout(searchTimer);
         doSearch(inp.value);
       });
       setTimeout(() => inp?.focus(), 40);
+      syncModeChips(initialQ);
       if (initialQ) doSearch(initialQ);
     },
   );
+}
+
+// --- Tier S: Session One-Click Digest ("复盘沉淀") ---
+function buildThreadDigestMarkdown(thread) {
+  if (!thread) return '';
+  const title = thread.title || `线程 ${String(thread.id || '').slice(0, 8)}`;
+  const cwd = thread.cwd || '未指定目录';
+  const turns = Array.isArray(thread.turns) ? thread.turns : [];
+  const userGoals = [];
+  const decisions = [];
+  const touchedFiles = new Set();
+  const commands = [];
+
+  for (const turn of turns) {
+    for (const item of turn.items || []) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'userMessage') {
+        const parts = Array.isArray(item.content) ? item.content.filter((p) => p?.type === 'text' && p.text).map((p) => p.text) : [];
+        const txt = (parts.join(' ') || item.text || '').replace(/\s+/g, ' ').trim();
+        if (txt) userGoals.push(txt.slice(0, 180));
+      } else if (item.type === 'agentMessage') {
+        const txt = String(item.text || '').trim();
+        if (txt) {
+          const firstLine = txt.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('```')) || txt;
+          decisions.push(firstLine.slice(0, 220));
+        }
+      } else if (item.type === 'fileChange') {
+        const changes = Array.isArray(item.changes) ? item.changes : (Array.isArray(item.raw?.changes) ? item.raw.changes : []);
+        for (const c of changes) {
+          if (c?.path) touchedFiles.add(c.path);
+        }
+      } else if (item.type === 'commandExecution') {
+        const cmd = String(item.command || item.raw?.command || '').replace(/\s+/g, ' ').trim();
+        const code = item.exitCode ?? item.raw?.exitCode;
+        if (cmd) commands.push({ cmd: cmd.slice(0, 120), code: code === undefined || code === null ? '-' : String(code) });
+      }
+    }
+  }
+
+  const plan = (thread.id && state.livePlanByThread.get(thread.id)) || thread.plan;
+  const planSteps = Array.isArray(plan?.plan) ? plan.plan : [];
+  const pendingTodos = planSteps.filter((s) => s.status !== 'completed' && s.status !== 'done').map((s) => s.step || s.title || '').filter(Boolean);
+
+  const lines = [
+    `# 会话复盘沉淀：${title}`,
+    '',
+    `- **工作区**：\`${cwd}\``,
+    `- **线程 ID**：\`${thread.id || '-'}\``,
+    `- **模型 / 策略**：${thread.model || state.selectedModel || '默认'} · ${thread.sandbox || state.selectedSandbox} / ${thread.approvalPolicy || state.selectedApproval}`,
+    `- **总轮次**：${turns.length} 轮 · 生成时间：${new Date().toLocaleString('zh-CN')}`,
+    '',
+    '## 核心诉求与关键决策',
+    ...(userGoals.slice(0, 6).map((g, i) => `${i + 1}. **诉求**：${g}`)),
+    ...(decisions.slice(-4).map((d) => `- **结论摘要**：${d}`)),
+    '',
+    '## 涉及修改的文件',
+    ...(touchedFiles.size ? Array.from(touchedFiles).map((f) => `- \`${f}\``) : ['- （本线程暂无记录的文件补丁变更）']),
+    '',
+    '## 执行的关键命令',
+    ...(commands.length ? commands.slice(-12).map((c) => `- \`${c.cmd}\` (exit ${c.code})`) : ['- （本线程未执行终端命令）']),
+    '',
+    '## 待办与下一步 (TODO)',
+    ...(pendingTodos.length ? pendingTodos.map((t) => `- [ ] ${t}`) : ['- [ ] 无未完成计划步骤，可继续下一里程碑']),
+  ];
+  return lines.join('\n');
+}
+
+function openThreadDigestModal() {
+  if (!state.currentThread) {
+    showToast('请先打开一个线程再生成复盘沉淀', true);
+    return;
+  }
+  const md = buildThreadDigestMarkdown(state.currentThread);
+  openModal(
+    '会话一键复盘沉淀',
+    `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <span style="font-size:12.5px;color:var(--text-muted);">已自动提取本线程决策、修改文件、命令记录与待办</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-ghost btn-xs" id="digestInsertBtn">${ico('cornerDownRight', 'ico-xs')} 插入输入框</button>
+          <button type="button" class="btn btn-primary btn-xs" id="digestCopyBtn">${ico('copy', 'ico-xs')} 复制复盘 Markdown</button>
+        </div>
+      </div>
+      <pre class="approval-cmd-pre digest-pre">${escapeHtml(md)}</pre>
+    `,
+    (body) => {
+      body.querySelector('#digestCopyBtn')?.addEventListener('click', () => copyToClipboard(md));
+      body.querySelector('#digestInsertBtn')?.addEventListener('click', () => {
+        insertTextIntoComposer(md);
+        closeModal();
+      });
+    },
+  );
+}
+
+// --- Tier S: Connection & Performance Diagnostics Modal ---
+async function openDiagnosticsModal() {
+  const token = openModal(
+    '连接与性能诊断浮窗',
+    '<div class="empty-hint" style="padding:18px;text-align:center;">正在采集服务端与前端运行时诊断信息...</div>',
+  );
+  let serverDiag = null;
+  let diagErr = '';
+  try {
+    serverDiag = await api('api/diagnostics');
+  } catch (err) {
+    diagErr = err.message || '无法拉取 /api/diagnostics';
+  }
+  if (token !== state.modalRenderToken) return;
+
+  let swState = '未注册';
+  if ('serviceWorker' in navigator) {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg?.active) swState = `${reg.active.state}${reg.waiting ? ' (有待激活新版本)' : ''}`;
+      else if (reg?.installing) swState = 'installing';
+    } catch {
+      swState = '查询受限';
+    }
+  } else {
+    swState = '不支持';
+  }
+  if (token !== state.modalRenderToken) return;
+
+  const domNodes = document.getElementsByTagName('*').length;
+  const sseStateMap = ['CONNECTING', 'OPEN', 'CLOSED'];
+  const sseReady = state.sse ? (sseStateMap[state.sse.readyState] || String(state.sse.readyState)) : 'NONE';
+  const copyStoreSize = window.__codexCopyStore instanceof Map ? window.__codexCopyStore.size : 0;
+  const bundle = {
+    capturedAt: new Date().toISOString(),
+    appVersion: `v${APP_VERSION}`,
+    server: serverDiag || { error: diagErr },
+    client: {
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      dpr: window.devicePixelRatio || 1,
+      sseReadyState: sseReady,
+      sseReconnectCount: state.sseReconnectCount,
+      lastEventId: state.lastEventId || null,
+      domNodeCount: domNodes,
+      copyStoreEntries: copyStoreSize,
+      streamingThreads: state.streamingByThread.size,
+      serviceWorker: swState,
+      recentErrors: state.clientErrors,
+    },
+  };
+  const bundleText = JSON.stringify(bundle, null, 2);
+
+  $('modalBody').innerHTML = `
+    <div class="inspector-section">
+      <div class="inspector-section-head">
+        <span class="inspector-section-title">${ico('server', 'ico-sm')} 服务端状态</span>
+        <span class="pill-badge">${escapeHtml(serverDiag?.connectionMode || state.codexStatus?.mode || 'unknown')}</span>
+      </div>
+      ${diagErr ? `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(diagErr)}</div>` : `
+        <div class="token-stat-grid diag-grid">
+          <div class="token-stat-cell"><div class="token-stat-label">运行时间</div><div class="token-stat-val">${serverDiag?.uptimeSec ?? '-'}s</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">RSS 内存</div><div class="token-stat-val">${serverDiag?.memRssMb ?? '-'} MB</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">SSE 客户端 / 活跃轮次</div><div class="token-stat-val">${serverDiag?.sseClients ?? 0} / ${serverDiag?.activeTurns ?? 0}</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">Node / 版本</div><div class="token-stat-val" style="font-size:12.5px;">${escapeHtml(serverDiag?.nodeVersion || '-')} · ${escapeHtml(serverDiag?.version || '')}</div></div>
+        </div>
+      `}
+    </div>
+    <div class="inspector-section">
+      <div class="inspector-section-head">
+        <span class="inspector-section-title">${ico('activity', 'ico-sm')} 前端运行时指标</span>
+        <span class="pill-badge">${escapeHtml(sseReady)}</span>
+      </div>
+      <div class="token-stat-grid diag-grid">
+        <div class="token-stat-cell"><div class="token-stat-label">DOM 节点数</div><div class="token-stat-val">${domNodes}</div></div>
+        <div class="token-stat-cell"><div class="token-stat-label">SSE 重连 / Last-ID</div><div class="token-stat-val">${state.sseReconnectCount} / ${escapeHtml(String(state.lastEventId || '-'))}</div></div>
+        <div class="token-stat-cell"><div class="token-stat-label">Service Worker</div><div class="token-stat-val" style="font-size:12.5px;">${escapeHtml(swState)}</div></div>
+        <div class="token-stat-cell"><div class="token-stat-label">视口 / 缓存槽</div><div class="token-stat-val" style="font-size:12.5px;">${window.innerWidth}x${window.innerHeight} · ${copyStoreSize}</div></div>
+      </div>
+      ${state.clientErrors.length ? `
+        <div style="margin-top:10px;">
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">最近客户端错误 (${state.clientErrors.length})</div>
+          <pre class="approval-cmd-pre">${escapeHtml(state.clientErrors.join('\n'))}</pre>
+        </div>
+      ` : '<div class="empty-hint" style="margin-top:8px;">无最近客户端异常记录</div>'}
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-ghost btn-sm" id="diagConnBtn">${ico('radio', 'ico-xs')} 连接管理</button>
+      <button type="button" class="btn btn-primary btn-sm" id="diagCopyBtn">${ico('copy', 'ico-xs')} 一键复制诊断包</button>
+    </div>
+  `;
+  $('modalBody').querySelector('#diagCopyBtn')?.addEventListener('click', () => copyToClipboard(bundleText));
+  $('modalBody').querySelector('#diagConnBtn')?.addEventListener('click', () => {
+    closeModal();
+    openConnectionModal();
+  });
 }
 
 function openNewThreadModal(presetCwd = '') {
@@ -3185,11 +3979,13 @@ function buildChangelogTimelineHtml(res) {
 }
 
 async function openChangelogModal() {
-  openModal('更新日志时间轴', '<div class="empty-hint" style="padding:20px;text-align:center;">正在加载 CHANGELOG.md...</div>');
+  const token = openModal('更新日志时间轴', '<div class="empty-hint" style="padding:20px;text-align:center;">正在加载 CHANGELOG.md...</div>');
   try {
     const res = await api('api/changelog');
+    if (token !== state.modalRenderToken) return;
     $('modalBody').innerHTML = buildChangelogTimelineHtml(res);
   } catch (err) {
+    if (token !== state.modalRenderToken) return;
     $('modalBody').innerHTML = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
   }
 }
@@ -3238,7 +4034,7 @@ function openSettingsModal() {
   const runningPolicy = cfg.runningSendPolicy || 'steer';
   const bark = cfg.bark || {};
 
-  // Symmetrical 5-palette grid: Obsidian full-row top + 2x2 Theme palettes below
+  // Symmetrical 5-palette grid: Obsidian full-row top + 2x2 theme palettes below
   const paletteCards = PALETTES.map((p) => {
     const active = state.uiPalette === p.id;
     return `
@@ -3274,7 +4070,7 @@ function openSettingsModal() {
 
       <div class="inspector-section">
         <div class="inspector-section-head">
-          <span class="inspector-section-title">${ico('palette', 'ico-sm')} 主题配色（5 套 Theme 官配）</span>
+          <span class="inspector-section-title">${ico('palette', 'ico-sm')} 主题配色（5 套官配主题）</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">${paletteCards}</div>
       </div>
@@ -3411,29 +4207,51 @@ function openSettingsModal() {
       </div>
     `,
     (body) => {
+      const syncSettingsInPlace = () => {
+        body.querySelectorAll('[data-set-palette]').forEach((b) => {
+          const active = b.dataset.setPalette === state.uiPalette;
+          b.classList.toggle('active', active);
+          const checkIco = b.querySelector(':scope > svg.ico');
+          if (active && !checkIco) b.insertAdjacentHTML('beforeend', ico('check', 'ico-sm'));
+          else if (!active && checkIco) checkIco.remove();
+        });
+        body.querySelectorAll('[data-set-style]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.setStyle === state.uiStyle);
+        });
+        body.querySelectorAll('[data-set-motion]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.setMotion === state.motionTier);
+        });
+        body.querySelectorAll('[data-set-send-policy]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.setSendPolicy === (state.config?.runningSendPolicy || 'steer'));
+        });
+        const dmBtn = body.querySelector('#toggleDaemonPrefBtn');
+        if (dmBtn) {
+          const on = state.config?.useSharedDaemon !== false;
+          dmBtn.classList.toggle('active', on);
+          dmBtn.textContent = on ? '已开启' : '已关闭';
+        }
+      };
+
       bindNetworkSettingsSection(body);
       body.querySelectorAll('[data-set-palette]').forEach((btn) => {
         btn.addEventListener('click', () => {
           applyAppearance({ palette: btn.dataset.setPalette }, true);
           sfx.tap();
-          closeModal();
-          openSettingsModal();
+          syncSettingsInPlace();
         });
       });
       body.querySelectorAll('[data-set-style]').forEach((btn) => {
         btn.addEventListener('click', () => {
           applyAppearance({ uiStyle: btn.dataset.setStyle }, true);
           sfx.toggle(btn.dataset.setStyle === 'pokespire');
-          closeModal();
-          openSettingsModal();
+          syncSettingsInPlace();
         });
       });
       body.querySelectorAll('[data-set-motion]').forEach((btn) => {
         btn.addEventListener('click', () => {
           applyAppearance({ motionTier: btn.dataset.setMotion }, true);
           sfx.tap();
-          closeModal();
-          openSettingsModal();
+          syncSettingsInPlace();
         });
       });
       const zoomRange = body.querySelector('#fontZoomRange');
@@ -3498,8 +4316,7 @@ function openSettingsModal() {
           state.config.runningSendPolicy = val;
           renderComposerControls();
           sfx.tap();
-          closeModal();
-          openSettingsModal();
+          syncSettingsInPlace();
         });
       });
       body.querySelector('#toggleDaemonPrefBtn')?.addEventListener('click', async () => {
@@ -3507,8 +4324,7 @@ function openSettingsModal() {
         await api('api/config', { method: 'PATCH', body: { useSharedDaemon: next } });
         state.config.useSharedDaemon = next;
         sfx.toggle(next);
-        closeModal();
-        openSettingsModal();
+        syncSettingsInPlace();
       });
       body.querySelectorAll('[data-bark-event]').forEach((chip) => {
         chip.addEventListener('click', () => {
@@ -3570,11 +4386,11 @@ function openSettingsModal() {
       });
       body.querySelectorAll('[data-revoke-sid]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          await api('api/config/devices/revoke', { method: 'POST', body: { sessionId: btn.dataset.revokeSid } });
+          const sid = btn.dataset.revokeSid;
+          await api('api/config/devices/revoke', { method: 'POST', body: { sessionId: sid } });
+          btn.closest('.tool-row-card')?.remove();
           showToast('已吊销该设备会话');
           await loadConfig();
-          closeModal();
-          openSettingsModal();
         });
       });
       body.querySelector('#logoutBtn')?.addEventListener('click', async () => {
@@ -3712,6 +4528,14 @@ function silentForegroundRecovery() {
   if (!state.authenticated) return;
   loadThreads().catch(() => {});
   loadPeerStatus();
+  api('api/codex/status')
+    .then((res) => {
+      if (res && typeof res === 'object') {
+        state.codexStatus = res.status && typeof res.status === 'object' ? res.status : res;
+        renderConnModePill();
+      }
+    })
+    .catch(() => {});
   if (state.currentThreadId) {
     openThread(state.currentThreadId, { silent: true }).catch(() => {});
   }
@@ -3723,7 +4547,8 @@ function silentForegroundRecovery() {
 function connectSse() {
   closeSse();
   if (!state.authenticated) return;
-  const es = new EventSource('api/events');
+  const qs = state.lastEventId ? `?lastEventId=${encodeURIComponent(state.lastEventId)}` : '';
+  const es = new EventSource(`api/events${qs}`);
   state.sse = es;
 
   es.onopen = () => {
@@ -3734,8 +4559,12 @@ function connectSse() {
   };
 
   es.onmessage = (ev) => {
+    if (ev.lastEventId) state.lastEventId = String(ev.lastEventId);
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg && msg.lastEventId !== undefined && msg.lastEventId !== null) {
+      state.lastEventId = String(msg.lastEventId);
+    }
     handleSseEvent(msg);
   };
 
@@ -3743,6 +4572,7 @@ function connectSse() {
     closeSse();
     if (!state.authenticated) return;
     state.sseHadDisconnect = true;
+    state.sseReconnectCount += 1;
     state.codexStatus = { ...(state.codexStatus || {}), state: 'reconnecting' };
     renderConnModePill();
     state.sseReconnectTimer = setTimeout(connectSse, 2500);
@@ -3763,12 +4593,12 @@ function handleSseEvent(ev) {
   if (!type || type === 'ping' || type === 'heartbeat') return;
 
   if (type === 'connected') {
-    if (ev.codexStatus) {
+    if (ev.codexStatus && typeof ev.codexStatus === 'object') {
       state.codexStatus = ev.codexStatus;
       renderConnModePill();
     }
     if (Array.isArray(ev.pendingApprovals)) {
-      state.pendingApprovals = ev.pendingApprovals;
+      state.pendingApprovals = filterResolvedApprovals(ev.pendingApprovals);
       renderApprovalBanner();
       renderSidebar();
     }
@@ -3777,7 +4607,10 @@ function handleSseEvent(ev) {
 
   if (type === 'status') {
     const prevState = state.codexStatus?.state;
-    state.codexStatus = ev.status || ev;
+    const nextStatus = (ev.status && typeof ev.status === 'object')
+      ? ev.status
+      : (ev.codexStatus && typeof ev.codexStatus === 'object' ? ev.codexStatus : ev);
+    state.codexStatus = nextStatus;
     renderConnModePill();
     if (state.codexStatus?.state === 'connected' && prevState !== 'connected') {
       if (state.skills.length === 0 && state.mcpServers.length === 0) {
@@ -3797,6 +4630,8 @@ function handleSseEvent(ev) {
 
   if (type === 'approval_requested') {
     const req = ev.approval || ev;
+    const filtered = filterResolvedApprovals([req]);
+    if (!filtered.length) return;
     const exists = state.pendingApprovals.some((a) => String(a.requestId) === String(req.requestId));
     if (!exists) {
       state.pendingApprovals = [...state.pendingApprovals, req];
@@ -3809,6 +4644,7 @@ function handleSseEvent(ev) {
 
   if (type === 'approval_resolved') {
     const rid = String(ev.requestId);
+    state.recentlyResolvedApprovals.set(rid, Date.now() + 10000);
     state.pendingApprovals = state.pendingApprovals.filter((a) => String(a.requestId) !== rid);
     state.questionDrafts.delete(rid);
     renderApprovalBanner();
@@ -3832,6 +4668,7 @@ function handleSseEvent(ev) {
   if (type === 'turn_started') {
     const tid = ev.threadId;
     if (tid) {
+      state.turnStartedAtByThread.set(tid, Date.now());
       const t = getThreadById(tid);
       if (t) {
         t.activeTurnId = ev.turnId || 'active';
@@ -3853,6 +4690,7 @@ function handleSseEvent(ev) {
     const tid = ev.threadId;
     if (tid) {
       state.streamingByThread.delete(tid);
+      state.turnStartedAtByThread.delete(tid);
       const t = getThreadById(tid);
       if (t) {
         t.activeTurnId = null;
@@ -3889,6 +4727,9 @@ function handleSseEvent(ev) {
     const item = ev.item || {};
     const itemId = ev.itemId || item.id;
     if (!tid || !itemId) return;
+    if (type === 'item_started' && item.type === 'userMessage' && state.optimisticUserTurn?.threadId === tid) {
+      state.optimisticUserTurn = null;
+    }
     const map = ensureStreamingMap(tid);
     const prev = map[itemId] || {};
     map[itemId] = {
@@ -3898,7 +4739,7 @@ function handleSseEvent(ev) {
       status: type === 'item_completed' ? (item.status || 'completed') : (item.status || 'inProgress'),
       raw: item,
     };
-    if (tid === state.currentThreadId) scheduleChatRender();
+    if (tid === state.currentThreadId) scheduleChatRender(false, null);
     return;
   }
 
@@ -3927,7 +4768,7 @@ function handleSseEvent(ev) {
     else if (ev.kind === 'reasoningSummaryPart') cur.reasoningSummary = `${cur.reasoningSummary || ''}\n`;
     else if (ev.kind === 'reasoningText') cur.reasoningText = `${cur.reasoningText || ''}${delta}`;
     map[itemId] = cur;
-    if (tid === state.currentThreadId) scheduleChatRender();
+    if (tid === state.currentThreadId) scheduleChatRender(false, itemId);
     return;
   }
 
@@ -3964,7 +4805,7 @@ function handleSseEvent(ev) {
     return;
   }
 
-  // BTW side-question live streaming
+  // BTW side-question live streaming (handles orphan deltas + throttled render)
   if (type.startsWith('btw_')) {
     if (ev.threadId && ev.threadId !== state.currentThreadId) return;
     if (type === 'btw_updated' && Array.isArray(ev.entries)) {
@@ -3973,13 +4814,27 @@ function handleSseEvent(ev) {
       for (const sid of Array.from(state.btwSelectedIds)) {
         if (!validIds.has(sid)) state.btwSelectedIds.delete(sid);
       }
-    } else if (ev.btwId) {
-      const idx = state.btwEntries.findIndex((e) => (e.id || e.btwId) === ev.btwId);
+      syncBtwTriggerUi();
+      if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
+      return;
+    }
+    if (ev.btwId) {
+      let idx = state.btwEntries.findIndex((e) => (e.id || e.btwId) === ev.btwId);
       if (type === 'btw_started') {
         const entry = ev.entry || { id: ev.btwId, question: ev.question || '', answer: '', reasoning: '', status: 'running' };
         if (idx >= 0) state.btwEntries[idx] = entry;
         else state.btwEntries.push(entry);
-      } else if (idx >= 0) {
+      } else {
+        if (idx < 0) {
+          state.btwEntries.push({
+            id: ev.btwId,
+            question: ev.question || '旁路提问',
+            answer: '',
+            reasoning: '',
+            status: 'running',
+          });
+          idx = state.btwEntries.length - 1;
+        }
         if (type === 'btw_delta') state.btwEntries[idx].answer = `${state.btwEntries[idx].answer || ''}${ev.delta || ''}`;
         if (type === 'btw_reasoning_delta') state.btwEntries[idx].reasoning = `${state.btwEntries[idx].reasoning || ''}${ev.delta || ''}`;
         if (type === 'btw_completed') {
@@ -3992,9 +4847,15 @@ function handleSseEvent(ev) {
           state.btwEntries[idx].error = ev.error || '旁路请求出错';
         }
       }
+      if (type === 'btw_delta' || type === 'btw_reasoning_delta') {
+        scheduleBtwRender();
+      } else {
+        clearTimeout(state.btwRenderTimer);
+        state.btwRenderTimer = 0;
+        syncBtwTriggerUi();
+        if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
+      }
     }
-    syncBtwTriggerUi();
-    if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
   }
 }
 
@@ -4018,6 +4879,9 @@ function autoResizeTextarea(el) {
 }
 
 function openMobileSidebar() {
+  if (isRightOverlayMode() && state.rightOpen) {
+    setRightPaneOpen(false);
+  }
   $('sidebar').classList.add('open');
   $('mobileBackdrop').classList.remove('hidden');
   focusActiveSessionInSidebar();
@@ -4025,9 +4889,165 @@ function openMobileSidebar() {
 
 function closeMobileSidebar() {
   $('sidebar').classList.remove('open');
-  if (!state.rightOpen || window.innerWidth > 1024) {
+  if (!state.rightOpen || !isRightOverlayMode()) {
     $('mobileBackdrop').classList.add('hidden');
   }
+}
+
+// --- Tier S: Voice Dictation (Web Speech API) ---
+function stopVoiceDictation(silent = false) {
+  const btn = $('voiceDictateBtn');
+  if (state.voiceRecognition) {
+    try { state.voiceRecognition.stop(); } catch {}
+    state.voiceRecognition = null;
+  }
+  state.voiceRecording = false;
+  if (btn) {
+    btn.classList.remove('is-recording', 'active');
+    btn.setAttribute('aria-pressed', 'false');
+    btn.title = '语音速记输入';
+  }
+  if (!silent) sfx.toggle(false);
+}
+
+function toggleVoiceDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    showToast('当前浏览器不支持语音速记输入', true);
+    return;
+  }
+  if (state.voiceRecording) {
+    stopVoiceDictation(false);
+    return;
+  }
+  const inp = $('promptInput');
+  const btn = $('voiceDictateBtn');
+  const rec = new SR();
+  rec.lang = 'zh-CN';
+  rec.continuous = true;
+  rec.interimResults = true;
+  const baseText = inp ? inp.value : '';
+  let finalBuf = '';
+
+  rec.onstart = () => {
+    state.voiceRecording = true;
+    if (btn) {
+      btn.classList.add('is-recording', 'active');
+      btn.setAttribute('aria-pressed', 'true');
+      btn.title = '正在听写，点击停止';
+    }
+    showToast('语音听写已开始，请说话...');
+    sfx.toggle(true);
+  };
+  rec.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const seg = e.results[i][0]?.transcript || '';
+      if (e.results[i].isFinal) finalBuf += seg;
+      else interim += seg;
+    }
+    if (inp) {
+      const prefix = baseText && !/\s$/.test(baseText) ? `${baseText} ` : baseText;
+      inp.value = `${prefix}${finalBuf}${interim}`;
+      autoResizeTextarea(inp);
+      saveCurrentDraft();
+    }
+  };
+  rec.onerror = (e) => {
+    if (e?.error && e.error !== 'aborted' && e.error !== 'no-speech') {
+      showToast(`语音听写失败：${e.error}`, true);
+    }
+    stopVoiceDictation(true);
+  };
+  rec.onend = () => {
+    if (state.voiceRecording) stopVoiceDictation(true);
+  };
+  state.voiceRecognition = rec;
+  try {
+    rec.start();
+  } catch (err) {
+    stopVoiceDictation(true);
+    showToast(`无法启动语音听写：${err.message}`, true);
+  }
+}
+
+function initVoiceDictationUi() {
+  const btn = $('voiceDictateBtn');
+  if (!btn) return;
+  const supported = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  btn.classList.toggle('hidden', !supported);
+  if (supported) {
+    btn.innerHTML = '<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>';
+  }
+}
+
+// --- Tier A: Coarse-Pointer Edge-Swipe for Overlay Drawers ---
+function initEdgeSwipeDrawers() {
+  const shell = $('appShell');
+  if (!shell) return;
+  let startX = 0;
+  let startY = 0;
+  let startEdge = null; // 'left' | 'right' | 'sidebar' | 'rightPane' | null
+  let tracking = false;
+
+  const isHorizontalScroller = (target) => {
+    if (!target || typeof target.closest !== 'function') return false;
+    return Boolean(target.closest('pre, code, table, .codex-diff-pre, .codex-cmd-terminal, .codex-controls-scroll, .filter-chips-row, .md-table-wrap, input, textarea, [contenteditable="true"]'));
+  };
+
+  shell.addEventListener('touchstart', (e) => {
+    if (!e.touches || e.touches.length !== 1) return;
+    if (!window.matchMedia('(pointer: coarse)').matches) return;
+    if (!$('modalOverlay')?.classList.contains('hidden') || !$('lightboxOverlay')?.classList.contains('hidden')) return;
+    const t = e.touches[0];
+    startX = t.clientX;
+    startY = t.clientY;
+    startEdge = null;
+    tracking = false;
+
+    const sidebarOpen = $('sidebar')?.classList.contains('open');
+    const rightOverlayOpen = state.rightOpen && isRightOverlayMode();
+    if (sidebarOpen) {
+      startEdge = 'sidebar';
+      tracking = true;
+      return;
+    }
+    if (rightOverlayOpen) {
+      if (isHorizontalScroller(e.target)) return;
+      startEdge = 'rightPane';
+      tracking = true;
+      return;
+    }
+    if (isHorizontalScroller(e.target)) return;
+    if (startX <= 26 && isSidebarOverlayMode()) {
+      startEdge = 'left';
+      tracking = true;
+    } else if (startX >= window.innerWidth - 26 && isRightOverlayMode()) {
+      startEdge = 'right';
+      tracking = true;
+    }
+  }, { passive: true });
+
+  shell.addEventListener('touchend', (e) => {
+    if (!tracking || !startEdge || !e.changedTouches || !e.changedTouches.length) return;
+    tracking = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - startX;
+    const dy = Math.abs(t.clientY - startY);
+    if (dy > 48) return;
+    if (startEdge === 'left' && dx > 56) {
+      openMobileSidebar();
+      sfx.tap();
+    } else if (startEdge === 'right' && dx < -56) {
+      setRightPaneOpen(true);
+      sfx.tap();
+    } else if (startEdge === 'sidebar' && dx < -56) {
+      closeMobileSidebar();
+    } else if (startEdge === 'rightPane' && dx > 56) {
+      setRightPaneOpen(false);
+    }
+    startEdge = null;
+  }, { passive: true });
 }
 
 function copyToClipboard(text) {
@@ -4129,7 +5149,7 @@ function bindEvents() {
   $('closeSidebarBtn')?.addEventListener('click', () => closeMobileSidebar());
   $('mobileBackdrop')?.addEventListener('click', () => {
     closeMobileSidebar();
-    if (window.innerWidth <= 1024 && state.rightOpen) setRightPaneOpen(false);
+    if (isRightOverlayMode() && state.rightOpen) setRightPaneOpen(false);
   });
   $('openSettingsBtn')?.addEventListener('click', () => openSettingsModal());
   $('sidebarNetPill')?.addEventListener('click', () => { sfx.tap(); openSettingsModal(); });
@@ -4138,7 +5158,80 @@ function bindEvents() {
     await Promise.all([loadThreads(), loadRateLimits()]);
     showToast('已刷新线程与限额');
   });
-  $('connModePill')?.addEventListener('click', () => openConnectionModal());
+
+  // Conn mode pill: click -> connection modal; long-press (500ms) or Shift-click -> diagnostics modal
+  const connPill = $('connModePill');
+  if (connPill) {
+    let lpTimer = 0;
+    let lpTriggered = false;
+    const cancelLp = () => {
+      clearTimeout(lpTimer);
+      lpTimer = 0;
+    };
+    connPill.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      lpTriggered = false;
+      cancelLp();
+      lpTimer = setTimeout(() => {
+        lpTimer = 0;
+        lpTriggered = true;
+        sfx.command();
+        openDiagnosticsModal();
+      }, 500);
+    });
+    connPill.addEventListener('pointerup', cancelLp);
+    connPill.addEventListener('pointerleave', cancelLp);
+    connPill.addEventListener('pointercancel', cancelLp);
+    connPill.addEventListener('click', (e) => {
+      if (lpTriggered) {
+        lpTriggered = false;
+        e.preventDefault();
+        return;
+      }
+      if (e.shiftKey) {
+        e.preventDefault();
+        sfx.command();
+        openDiagnosticsModal();
+        return;
+      }
+      openConnectionModal();
+    });
+  }
+
+  $('voiceDictateBtn')?.addEventListener('click', () => toggleVoiceDictation());
+  $('ctxUsageBadge')?.addEventListener('click', () => {
+    if ($('ctxUsageBadge')?.classList.contains('is-danger') && state.currentThreadId) {
+      executeSlashCommand('/compact');
+    }
+  });
+
+  // Keyboard activation (Enter / Space) on role="button" .session-item rows
+  $('sidebarList')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const item = e.target.closest('.session-item[data-action="select-thread"]');
+    if (!item || e.target !== item) return;
+    e.preventDefault();
+    if (item.dataset.threadId) openThread(item.dataset.threadId);
+  });
+
+  // Persist user-input approval free-text drafts so re-renders never wipe typed text
+  $('approvalBanner')?.addEventListener('input', (e) => {
+    const inp = e.target.closest('.question-free-input');
+    if (!inp) return;
+    const rid = String(inp.dataset.reqId || '');
+    const qid = String(inp.dataset.qId || '');
+    if (!rid || !qid) return;
+    let draft = state.questionDrafts.get(rid);
+    if (!draft) { draft = {}; state.questionDrafts.set(rid, draft); }
+    const cur = draft[qid];
+    if (cur instanceof Set) {
+      draft[qid] = { selected: cur, text: inp.value };
+    } else if (!cur || typeof cur !== 'object') {
+      draft[qid] = { selected: new Set(), text: inp.value };
+    } else {
+      cur.text = inp.value;
+    }
+  });
   $('activeTasksPill')?.addEventListener('click', () => {
     sfx.tap();
     openActiveTasksModal();
@@ -4459,6 +5552,17 @@ function bindEvents() {
       return;
     }
 
+    // Inline Markdown images with data-lightbox attribute
+    const lbEl = e.target.closest('[data-lightbox]');
+    if (lbEl) {
+      const src = lbEl.dataset.lightbox || lbEl.getAttribute('src') || '';
+      if (src) {
+        e.preventDefault();
+        openLightbox(src);
+      }
+      return;
+    }
+
     const actEl = e.target.closest('[data-action]');
     if (!actEl) return;
     const action = actEl.dataset.action;
@@ -4620,17 +5724,41 @@ function bindEvents() {
       return;
     }
     if (action === 'copy-text') {
-      copyToClipboard(actEl.dataset.text || '');
+      const txt = actEl.dataset.copyKey ? getCopyPayload(actEl.dataset.copyKey) : (actEl.dataset.text || '');
+      copyToClipboard(txt);
       return;
     }
     if (action === 'quote-text') {
-      const q = String(actEl.dataset.text || '').split('\n').map((l) => `> ${l}`).join('\n');
+      const raw = actEl.dataset.copyKey ? getCopyPayload(actEl.dataset.copyKey) : (actEl.dataset.text || '');
+      const q = String(raw).split('\n').map((l) => `> ${l}`).join('\n');
       insertTextIntoComposer(`${q}\n\n`);
       return;
     }
     if (action === 'insert-prompt') {
-      insertTextIntoComposer(actEl.dataset.text || '');
+      const txt = actEl.dataset.copyKey ? getCopyPayload(actEl.dataset.copyKey) : (actEl.dataset.text || '');
+      insertTextIntoComposer(txt);
       sfx.command();
+      return;
+    }
+    if (action === 'expand-full-diff') {
+      const dk = actEl.dataset.diffKey;
+      if (dk) {
+        state.expandedDiffs.add(dk);
+        if (actEl.closest('#rightBody')) renderRightPane();
+        else renderChatCanvas(false);
+        sfx.tap();
+      }
+      return;
+    }
+    if (action === 'toggle-diff-wrap') {
+      const container = actEl.closest('.codex-card-body, .git-file-diff-body, .modal-body');
+      const pre = container?.querySelector('.codex-diff-pre');
+      if (pre) {
+        const wrapped = pre.classList.toggle('is-wrapped');
+        actEl.classList.toggle('active', wrapped);
+        actEl.setAttribute('aria-pressed', wrapped ? 'true' : 'false');
+        sfx.toggle(wrapped);
+      }
       return;
     }
     if (action === 'lightbox') {
@@ -4686,18 +5814,26 @@ function bindEvents() {
     }
     if (action === 'select-q-opt') {
       const rid = String(actEl.dataset.reqId);
-      const qid = actEl.dataset.qId;
+      const qid = String(actEl.dataset.qId || '');
       const val = actEl.dataset.optVal;
       let draft = state.questionDrafts.get(rid);
       if (!draft) { draft = {}; state.questionDrafts.set(rid, draft); }
-      if (!draft[qid]) draft[qid] = new Set();
-      if (draft[qid].has(val)) {
-        draft[qid].delete(val);
+      let entry = draft[qid];
+      if (entry instanceof Set) {
+        entry = { selected: entry, text: '' };
+        draft[qid] = entry;
+      } else if (!entry || typeof entry !== 'object') {
+        entry = { selected: new Set(), text: '' };
+        draft[qid] = entry;
+      }
+      if (!(entry.selected instanceof Set)) entry.selected = new Set();
+      if (entry.selected.has(val)) {
+        entry.selected.delete(val);
         actEl.classList.remove('selected');
       } else {
-        draft[qid].clear();
+        entry.selected.clear();
         actEl.closest('.question-opts-grid')?.querySelectorAll('.question-opt-btn').forEach((b) => b.classList.remove('selected'));
-        draft[qid].add(val);
+        entry.selected.add(val);
         actEl.classList.add('selected');
       }
       sfx.tap();
@@ -4708,25 +5844,31 @@ function bindEvents() {
       return;
     }
     if (action === 'pick-model') {
+      const prevSnap = { model: state.selectedModel, effort: state.selectedEffort, sandbox: state.selectedSandbox, approval: state.selectedApproval };
       state.selectedModel = actEl.dataset.modelId;
       renderComposerControls();
+      renderTopbar();
       closeAllPopovers();
-      persistThreadSetting({ model: state.selectedModel });
+      persistThreadSetting({ model: state.selectedModel }, prevSnap);
       sfx.tap();
       return;
     }
     if (action === 'pick-effort') {
+      const prevSnap = { model: state.selectedModel, effort: state.selectedEffort, sandbox: state.selectedSandbox, approval: state.selectedApproval };
       state.selectedEffort = actEl.dataset.effortId;
       renderComposerControls();
-      openModelPopover();
-      persistThreadSetting({ reasoningEffort: state.selectedEffort });
+      renderTopbar();
+      openModelPopover(true);
+      persistThreadSetting({ reasoningEffort: state.selectedEffort }, prevSnap);
       return;
     }
     if (action === 'pick-sandbox') {
+      const prevSnap = { model: state.selectedModel, effort: state.selectedEffort, sandbox: state.selectedSandbox, approval: state.selectedApproval };
       state.selectedSandbox = actEl.dataset.sandboxId;
       renderComposerControls();
+      renderTopbar();
       closeAllPopovers();
-      persistThreadSetting({ sandbox: state.selectedSandbox });
+      persistThreadSetting({ sandbox: state.selectedSandbox }, prevSnap);
       if (state.selectedSandbox === 'danger-full-access') {
         showToast('已切换为完全访问模式 (danger-full-access)，请留意命令与文件写入风险');
       }
@@ -4734,15 +5876,22 @@ function bindEvents() {
       return;
     }
     if (action === 'pick-approval') {
+      const prevSnap = { model: state.selectedModel, effort: state.selectedEffort, sandbox: state.selectedSandbox, approval: state.selectedApproval };
       state.selectedApproval = actEl.dataset.approvalId;
       renderComposerControls();
+      renderTopbar();
       closeAllPopovers();
-      persistThreadSetting({ approvalPolicy: state.selectedApproval });
+      persistThreadSetting({ approvalPolicy: state.selectedApproval }, prevSnap);
       sfx.tap();
       return;
     }
     if (action === 'run-slash') {
-      $('promptInput').value = '';
+      const pi = $('promptInput');
+      if (pi) {
+        pi.value = '';
+        autoResizeTextarea(pi);
+      }
+      clearCurrentDraft();
       await executeSlashCommand(actEl.dataset.cmd);
       return;
     }
@@ -4854,10 +6003,11 @@ function bindEvents() {
     if (action === 'thread-compact') { closeAllPopovers(); await doCompactThread(); return; }
     if (action === 'thread-revert') { closeAllPopovers(); await doRevertThread(); return; }
     if (action === 'thread-review') { closeAllPopovers(); await doReviewThread(); return; }
+    if (action === 'thread-digest') { closeAllPopovers(); openThreadDigestModal(); return; }
     if (action === 'thread-handoff-peer') { closeAllPopovers(); await handoffCurrentThreadToPeer(); return; }
     if (action === 'thread-export') {
       closeAllPopovers();
-      window.open(`api/threads/${encodeURIComponent(state.currentThreadId)}/export`, '_blank');
+      window.open(`api/threads/${encodeURIComponent(state.currentThreadId)}/export`, '_blank', 'noopener');
       return;
     }
     if (action === 'thread-pin') {
@@ -4901,8 +6051,11 @@ function bindEvents() {
         danger: true,
         onConfirm: async () => {
           await api(`api/threads/${encodeURIComponent(tid)}`, { method: 'DELETE' });
-          state.currentThreadId = null;
-          state.currentThread = null;
+          clearThreadLiveCaches(tid);
+          if (state.currentThreadId === tid) {
+            state.currentThreadId = null;
+            state.currentThread = null;
+          }
           showToast('线程已删除');
           await loadThreads();
           renderTopbar();
@@ -4965,8 +6118,8 @@ function openUpdateConfirmModal() {
   if (running) warnLines.push('当前线程正在后台运行，刷新页面不会中断后台任务，刷新后可继续查看进度。');
 
   const verLine = nextVer && normalizeSemver(nextVer) !== normalizeSemver(curVer)
-    ? `${escapeHtml(curVer)} → <strong>${escapeHtml(nextVer)}</strong>`
-    : `${escapeHtml(curVer)} → <strong>最新构建${nextBuild ? ` (${escapeHtml(String(nextBuild).slice(0, 8))})` : ''}</strong>`;
+    ? `${escapeHtml(curVer)} -> <strong>${escapeHtml(nextVer)}</strong>`
+    : `${escapeHtml(curVer)} -> <strong>最新构建${nextBuild ? ` (${escapeHtml(String(nextBuild).slice(0, 8))})` : ''}</strong>`;
 
   openModal(
     '确认更新工作台',
@@ -5382,8 +6535,13 @@ async function bootAuthenticatedApp() {
       await openThread(threadId);
     },
   });
-  onNetworkContextChange(() => syncSidebarNetworkBadge($('sidebarNetPill')));
+  if (typeof state.unsubNetCtx === 'function') {
+    try { state.unsubNetCtx(); } catch {}
+    state.unsubNetCtx = null;
+  }
+  state.unsubNetCtx = onNetworkContextChange(() => syncSidebarNetworkBadge($('sidebarNetPill')));
   syncSidebarNetworkBadge($('sidebarNetPill'));
+  renderConnModePill();
 
   const handledDeepLink = await handleBootDeepLinks();
   // Auto-open most recent thread on desktop if none selected and no deep link took over
@@ -5412,10 +6570,23 @@ async function init() {
   }, false);
 
   mountStaticIcons();
+  const verPill = $('brandVersionPill');
+  if (verPill) verPill.textContent = `v${APP_VERSION}`;
+  initVoiceDictationUi();
   initPokespireUI();
   initVisualViewportSync();
+  initEdgeSwipeDrawers();
   bindEvents();
   initUpdateGuard();
+  renderConnModePill();
+
+  window.addEventListener('error', (e) => {
+    recordClientError(e?.message || 'window error');
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e?.reason;
+    recordClientError(r?.message || String(r || 'unhandledrejection'));
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.authenticated) {

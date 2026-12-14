@@ -18,9 +18,49 @@ const DEFAULT_PORT = Number(process.env.CODEX_LAN_PORT || 8788);
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000; // 365-day one-time device login
 const MAX_LOGIN_FAILS = 6;
 const LOCKOUT_MS = 30 * 1000;
+const LOGIN_ATTEMPT_TTL_MS = 15 * 60 * 1000;
+const LOGIN_ATTEMPTS_MAX_ENTRIES = 2000;
+const GLOBAL_LOGIN_WINDOW_MS = 60 * 1000;
+const GLOBAL_LOGIN_MAX_FAILS = 60;
+const MAX_BTW_THREAD_IDS = 5000;
+const BTW_CACHE_STAT_INTERVAL_MS = 2000;
 
-const loginAttempts = new Map(); // ip -> { count, until }
+const loginAttempts = new Map(); // ip -> { count, until, lastFailAt }
+let globalLoginFails = { windowStart: 0, count: 0, until: 0 };
 let sharedSyncAdapter = null;
+
+// In-memory mtime-validated caches to avoid repeated sync disk I/O on hot paths
+let configCache = { sig: '', data: null };
+let sessionsCache = { sig: '', list: null };
+let btwCache = { loaded: false, sig: '', checkedAt: 0, list: [], set: new Set() };
+
+function getFileSig(file) {
+  try {
+    const st = fs.statSync(file);
+    return `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return '';
+    return null;
+  }
+}
+
+function invalidateConfigCache() {
+  configCache = { sig: '', data: null };
+}
+
+function invalidateSessionsCache() {
+  sessionsCache = { sig: '', list: null };
+}
+
+function invalidateBtwCache() {
+  btwCache = { loaded: false, sig: '', checkedAt: 0, list: [], set: new Set() };
+}
+
+function makeStatusError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
 
 export function registerSharedSyncAdapter(adapter) {
   sharedSyncAdapter = adapter && typeof adapter === 'object' ? adapter : null;
@@ -121,6 +161,7 @@ export function syncConfigFromShared() {
 
     if (changed) {
       writeJsonAtomic(CONFIG_FILE, next, 0o600);
+      configCache = { sig: getFileSig(CONFIG_FILE) || '', data: next };
     }
     return next;
   } catch {
@@ -140,9 +181,24 @@ export function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
 }
 
 export function verifyPinHash(pin, salt, expectedHash) {
-  if (!pin || !salt || !expectedHash) return false;
+  if (!pin || !salt || !expectedHash || typeof expectedHash !== 'string') return false;
+  if (expectedHash.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(expectedHash)) return false;
   const computed = crypto.scryptSync(String(pin), salt, 64);
   const expected = Buffer.from(expectedHash, 'hex');
+  if (computed.length !== expected.length) return false;
+  return crypto.timingSafeEqual(computed, expected);
+}
+
+export async function verifyPinHashAsync(pin, salt, expectedHash) {
+  if (!pin || !salt || !expectedHash || typeof expectedHash !== 'string') return false;
+  if (expectedHash.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(expectedHash)) return false;
+  const expected = Buffer.from(expectedHash, 'hex');
+  const computed = await new Promise((resolve, reject) => {
+    crypto.scrypt(String(pin), salt, 64, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
   if (computed.length !== expected.length) return false;
   return crypto.timingSafeEqual(computed, expected);
 }
@@ -153,6 +209,36 @@ function readJsonSafe(file, fallback) {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return fallback;
+  }
+}
+
+function readConfigFileStrict() {
+  const sig = getFileSig(CONFIG_FILE);
+  if (sig === '') {
+    invalidateConfigCache();
+    return { exists: false, data: null };
+  }
+  if (sig && configCache.data && configCache.sig === sig) {
+    return { exists: true, data: configCache.data };
+  }
+  try {
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('config.json 根节点不是有效的 JSON 对象');
+    }
+    configCache = { sig: getFileSig(CONFIG_FILE) || sig || '', data: parsed };
+    return { exists: true, data: parsed };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      invalidateConfigCache();
+      return { exists: false, data: null };
+    }
+    if (configCache.data) {
+      console.warn(`[codex-lan] 读取 config.json 失败，保留内存缓存且不覆盖原文件: ${err?.message || err}`);
+      return { exists: true, data: configCache.data };
+    }
+    throw new Error(`读取已有 config.json 失败（已拒绝覆盖，请先修复或备份原文件）: ${err?.message || err}`);
   }
 }
 
@@ -168,10 +254,11 @@ export function initConfig(initialPin = null) {
   ensureDir(UPLOADS_DIR, 0o700);
   ensureDir(BTW_THREADS_DIR, 0o700);
 
-  let cfg = readJsonSafe(CONFIG_FILE, null);
-  if (!cfg) {
+  const existing = readConfigFileStrict();
+  let cfg = existing.data;
+  if (!existing.exists) {
     const providedPin = initialPin || process.env.CODEX_LAN_INIT_PIN;
-    const pin = providedPin || String(crypto.randomInt(100000, 999999));
+    const pin = providedPin || String(crypto.randomInt(100000, 1000000));
     if (!providedPin) {
       console.log(`[codex-lan] 首次初始化，已生成随机初始访问口令: ${pin}（后续可通过网页设置或 codex-lan reset-pin 修改）`);
     }
@@ -222,7 +309,7 @@ export function initConfig(initialPin = null) {
         { label: '代码审查', text: '请审查当前未提交改动中的边界条件、潜在 bug 与安全风险。' },
       ],
       uiPrefs: {
-        theme: 'cobalt',
+        theme: 'obsidian',
         style: 'pokespire',
         fontZoom: 100,
         sfxEnabled: true,
@@ -230,6 +317,7 @@ export function initConfig(initialPin = null) {
       createdAt: new Date().toISOString(),
     };
     writeJsonAtomic(CONFIG_FILE, cfg, 0o600);
+    configCache = { sig: getFileSig(CONFIG_FILE) || '', data: cfg };
   }
   return cfg;
 }
@@ -276,6 +364,7 @@ export function saveConfig(patch) {
     }
   }
   writeJsonAtomic(CONFIG_FILE, next, 0o600);
+  configCache = { sig: getFileSig(CONFIG_FILE) || '', data: next };
   if (pinnedTouched && sharedSyncAdapter && typeof sharedSyncAdapter.writePinned === 'function') {
     try { sharedSyncAdapter.writePinned(next.pinnedWorkspaces, next.pinnedWorkspacesUpdatedAt); } catch {}
   }
@@ -288,7 +377,7 @@ export function saveConfig(patch) {
 export function setPin(newPin) {
   const str = String(newPin || '').trim();
   if (str.length < 4 || str.length > 64) {
-    throw new Error('口令长度需在 4–64 位之间');
+    throw makeStatusError('口令长度需在 4–64 位之间', 400);
   }
   const { salt, hash } = hashPin(str);
   return saveConfig({ pinSalt: salt, pinHash: hash, pinUpdatedAt: new Date().toISOString() });
@@ -329,7 +418,7 @@ export function getPublicConfig() {
     },
     customPrompts: Array.isArray(cfg.customPrompts) ? cfg.customPrompts : [],
     uiPrefs: {
-      theme: cfg.uiPrefs?.theme || 'cobalt',
+      theme: cfg.uiPrefs?.theme || 'obsidian',
       style: cfg.uiPrefs?.style || 'pokespire',
       fontZoom: Number(cfg.uiPrefs?.fontZoom) || 100,
       sfxEnabled: cfg.uiPrefs?.sfxEnabled !== false,
@@ -347,7 +436,7 @@ export function recordRecentWorkspace(dirPath) {
 }
 
 export function addPinnedWorkspace(name, dirPath) {
-  if (!dirPath) throw new Error('工作区路径不能为空');
+  if (!dirPath) throw makeStatusError('工作区路径不能为空', 400);
   const normalized = path.resolve(dirPath);
   const label = String(name || path.basename(normalized) || normalized).trim().slice(0, 60);
   const cfg = getConfig();
@@ -417,32 +506,68 @@ export function deleteAnnotation(threadId) {
 
 // --- Hidden BTW Codex Thread ID Registry & Per-Thread Store Helpers ---
 
-export function loadBtwThreadIds() {
+function ensureBtwCacheLoaded(forceStat = false) {
+  const now = Date.now();
+  if (btwCache.loaded && !forceStat && now - btwCache.checkedAt < BTW_CACHE_STAT_INTERVAL_MS) {
+    return btwCache;
+  }
+  btwCache.checkedAt = now;
+  const sig = getFileSig(BTW_THREADS_INDEX_FILE);
+  if (sig === '') {
+    btwCache = { loaded: true, sig: '', checkedAt: now, list: [], set: new Set() };
+    return btwCache;
+  }
+  if (btwCache.loaded && sig && btwCache.sig === sig) {
+    return btwCache;
+  }
   const arr = readJsonSafe(BTW_THREADS_INDEX_FILE, []);
-  return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x) : []);
+  const list = Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x) : [];
+  btwCache = { loaded: true, sig: sig || '', checkedAt: now, list, set: new Set(list) };
+  return btwCache;
+}
+
+export function loadBtwThreadIds() {
+  const cache = ensureBtwCacheLoaded(false);
+  return new Set(cache.set);
 }
 
 export function recordBtwThreadId(codexThreadId) {
   if (!codexThreadId) return;
   const id = String(codexThreadId).trim();
   if (!id) return;
-  const arr = readJsonSafe(BTW_THREADS_INDEX_FILE, []);
-  const list = Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x && x !== id) : [];
+  const cache = ensureBtwCacheLoaded(true);
+  const list = cache.list.filter((x) => x !== id);
   list.unshift(id);
-  writeJsonAtomic(BTW_THREADS_INDEX_FILE, list.slice(0, 1000), 0o600);
+  const trimmed = list.slice(0, MAX_BTW_THREAD_IDS);
+  writeJsonAtomic(BTW_THREADS_INDEX_FILE, trimmed, 0o600);
+  btwCache = {
+    loaded: true,
+    sig: getFileSig(BTW_THREADS_INDEX_FILE) || '',
+    checkedAt: Date.now(),
+    list: trimmed,
+    set: new Set(trimmed),
+  };
 }
 
 export function removeBtwThreadId(codexThreadId) {
   if (!codexThreadId) return;
   const id = String(codexThreadId).trim();
-  const arr = readJsonSafe(BTW_THREADS_INDEX_FILE, []);
-  const list = Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x && x !== id) : [];
+  if (!id) return;
+  const cache = ensureBtwCacheLoaded(true);
+  const list = cache.list.filter((x) => x !== id);
   writeJsonAtomic(BTW_THREADS_INDEX_FILE, list, 0o600);
+  btwCache = {
+    loaded: true,
+    sig: getFileSig(BTW_THREADS_INDEX_FILE) || '',
+    checkedAt: Date.now(),
+    list,
+    set: new Set(list),
+  };
 }
 
 export function isBtwThreadId(codexThreadId) {
   if (!codexThreadId) return false;
-  return loadBtwThreadIds().has(String(codexThreadId));
+  return ensureBtwCacheLoaded(false).set.has(String(codexThreadId));
 }
 
 export function resolveBtwStorePath(mainThreadId) {
@@ -485,51 +610,95 @@ export function deleteBtwStore(mainThreadId) {
 
 function loadAuthSessions() {
   const now = Date.now();
+  const sig = getFileSig(SESSIONS_FILE);
+  if (sig === '') {
+    sessionsCache = { sig: '', list: [] };
+    return [];
+  }
+  if (sig && sessionsCache.list && sessionsCache.sig === sig) {
+    return sessionsCache.list.filter((s) => s && s.expiresAt > now);
+  }
   const list = readJsonSafe(SESSIONS_FILE, []);
-  return Array.isArray(list) ? list.filter((s) => s && s.expiresAt > now) : [];
+  const active = Array.isArray(list) ? list.filter((s) => s && s.expiresAt > now) : [];
+  sessionsCache = { sig: sig || '', list: active };
+  return active;
 }
 
 function persistAuthSessions(list) {
-  writeJsonAtomic(SESSIONS_FILE, list, 0o600);
+  const safeList = Array.isArray(list) ? list : [];
+  writeJsonAtomic(SESSIONS_FILE, safeList, 0o600);
+  sessionsCache = { sig: getFileSig(SESSIONS_FILE) || '', list: safeList };
+}
+
+function pruneLoginAttempts(now = Date.now()) {
+  for (const [k, entry] of loginAttempts.entries()) {
+    const expiredLockout = entry.until && now >= entry.until;
+    const staleEntry = !entry.until && now - (entry.lastFailAt || 0) > LOGIN_ATTEMPT_TTL_MS;
+    if (expiredLockout || staleEntry) {
+      loginAttempts.delete(k);
+    }
+  }
+  if (loginAttempts.size > LOGIN_ATTEMPTS_MAX_ENTRIES) {
+    const excess = loginAttempts.size - LOGIN_ATTEMPTS_MAX_ENTRIES;
+    let removed = 0;
+    for (const k of loginAttempts.keys()) {
+      loginAttempts.delete(k);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
 }
 
 export function checkLoginRateLimit(ip) {
+  const now = Date.now();
+  if (globalLoginFails.until && now < globalLoginFails.until) {
+    return { allowed: false, retryAfterSec: Math.ceil((globalLoginFails.until - now) / 1000) };
+  }
+  if (globalLoginFails.until && now >= globalLoginFails.until) {
+    globalLoginFails = { windowStart: 0, count: 0, until: 0 };
+  }
   const key = ip || 'unknown';
   const entry = loginAttempts.get(key);
   if (!entry) return { allowed: true };
-  if (entry.until && Date.now() < entry.until) {
-    return { allowed: false, retryAfterSec: Math.ceil((entry.until - Date.now()) / 1000) };
+  if (entry.until && now < entry.until) {
+    return { allowed: false, retryAfterSec: Math.ceil((entry.until - now) / 1000) };
   }
-  if (entry.until && Date.now() >= entry.until) {
+  if ((entry.until && now >= entry.until) || (!entry.until && now - (entry.lastFailAt || 0) > LOGIN_ATTEMPT_TTL_MS)) {
     loginAttempts.delete(key);
   }
   return { allowed: true };
 }
 
-export function verifyLogin(pin, ip, userAgent) {
-  const rate = checkLoginRateLimit(ip);
-  if (!rate.allowed) {
-    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+function recordLoginFailure(ip) {
+  const now = Date.now();
+  pruneLoginAttempts(now);
+  const key = ip || 'unknown';
+  const cur = loginAttempts.get(key) || { count: 0, until: 0, lastFailAt: now };
+  cur.count += 1;
+  cur.lastFailAt = now;
+  if (cur.count >= MAX_LOGIN_FAILS) {
+    cur.until = now + LOCKOUT_MS;
+    cur.count = 0;
   }
-  const cfg = getConfig();
-  const valid = verifyPinHash(pin, cfg.pinSalt, cfg.pinHash);
-  if (!valid) {
-    const key = ip || 'unknown';
-    const cur = loginAttempts.get(key) || { count: 0, until: 0 };
-    cur.count += 1;
-    if (cur.count >= MAX_LOGIN_FAILS) {
-      cur.until = Date.now() + LOCKOUT_MS;
-      cur.count = 0;
-    }
-    loginAttempts.set(key, cur);
-    return { ok: false, status: 401, error: '口令错误，请重新输入' };
-  }
+  loginAttempts.set(key, cur);
 
+  if (!globalLoginFails.windowStart || now - globalLoginFails.windowStart > GLOBAL_LOGIN_WINDOW_MS) {
+    globalLoginFails = { windowStart: now, count: 1, until: 0 };
+  } else {
+    globalLoginFails.count += 1;
+    if (globalLoginFails.count >= GLOBAL_LOGIN_MAX_FAILS) {
+      globalLoginFails.until = now + LOCKOUT_MS;
+      globalLoginFails.count = 0;
+    }
+  }
+}
+
+function issueAuthSession(ip, userAgent) {
   loginAttempts.delete(ip || 'unknown');
   const token = crypto.randomBytes(32).toString('hex');
   const id = crypto.randomBytes(8).toString('hex');
   const now = Date.now();
-  const sessions = loadAuthSessions();
+  const sessions = [...loadAuthSessions()];
   const session = {
     id,
     tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
@@ -543,6 +712,34 @@ export function verifyLogin(pin, ip, userAgent) {
   sessions.push(session);
   persistAuthSessions(sessions);
   return { ok: true, token, session };
+}
+
+export function verifyLogin(pin, ip, userAgent) {
+  const rate = checkLoginRateLimit(ip);
+  if (!rate.allowed) {
+    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+  }
+  const cfg = getConfig();
+  const valid = verifyPinHash(pin, cfg.pinSalt, cfg.pinHash);
+  if (!valid) {
+    recordLoginFailure(ip);
+    return { ok: false, status: 401, error: '口令错误，请重新输入' };
+  }
+  return issueAuthSession(ip, userAgent);
+}
+
+export async function verifyLoginAsync(pin, ip, userAgent) {
+  const rate = checkLoginRateLimit(ip);
+  if (!rate.allowed) {
+    return { ok: false, status: 429, error: `尝试次数过多，请 ${rate.retryAfterSec} 秒后重试` };
+  }
+  const cfg = getConfig();
+  const valid = await verifyPinHashAsync(pin, cfg.pinSalt, cfg.pinHash);
+  if (!valid) {
+    recordLoginFailure(ip);
+    return { ok: false, status: 401, error: '口令错误，请重新输入' };
+  }
+  return issueAuthSession(ip, userAgent);
 }
 
 export function validateSessionToken(token) {

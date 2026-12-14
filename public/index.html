@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Codex AW" />
@@ -52,7 +52,7 @@
               <span class="brand-title">Codex AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.3.1</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.4.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="globalSearchBtn" type="button" class="icon-btn sidebar-compact-btn" title="全局全文检索 (Cmd+K)" aria-label="全局检索"></button>
@@ -197,6 +197,7 @@
               <button id="composerExtrasBtn" type="button" class="icon-btn composer-bar-btn" aria-expanded="false" title="展开/收起指令、技能与模板" aria-label="展开快捷工具"></button>
               <button id="photoBtn" type="button" class="icon-btn composer-bar-btn" title="相册或拍照发图" aria-label="上传图片"></button>
               <button id="fileBtn" type="button" class="icon-btn composer-bar-btn" title="附加文件" aria-label="附加文件"></button>
+              <button id="voiceDictateBtn" type="button" class="icon-btn composer-bar-btn voice-btn hidden" title="语音速记输入" aria-label="语音速记输入" aria-pressed="false"></button>
               <button id="btwOpenBtn" type="button" class="icon-btn composer-bar-btn btw-trigger-btn" title="打开本线程旁路提问 (BTW)" aria-label="旁路提问"></button>
             </div>
             <span class="composer-quick-sep" aria-hidden="true"></span>
@@ -206,6 +207,9 @@
               <button id="approvalPolicyBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换命令与写入审批策略"></button>
             </div>
             <span id="ctxUsageBadge" class="composer-ctx-readout hidden"></span>
+          </div>
+          <div id="ctxProgressBar" class="ctx-progress-bar hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="上下文窗口使用率">
+            <div id="ctxProgressFill" class="ctx-progress-fill"></div>
           </div>
 
           <div id="draftBanner" class="draft-banner hidden" role="region" aria-label="新建草稿工作区"></div>

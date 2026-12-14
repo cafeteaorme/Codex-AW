@@ -14,7 +14,7 @@ usage() {
 
 选项:
   -y, --yes, --non-interactive  无人值守模式（不阻塞等待交互输入，适合 AI Agent 或脚本部署）
-  --port <PORT>                 指定初始监听端口（默认 8788，也可通过 CODEX_LAN_PORT 指定）
+  --port <PORT>                 指定初始监听端口（1024-65535，默认 8788，也可通过 CODEX_LAN_PORT 指定）
   --skip-start                  仅完成初始化配置，不立即启动后台常驻服务
   -h, --help                    显示帮助
 
@@ -25,6 +25,14 @@ usage() {
 EOF
 }
 
+validate_port() {
+  local p="$1"
+  if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1024 || p > 65535 )); then
+    echo "错误：无效端口号 '${p}'，请提供 1024-65535 之间的纯数字端口。" >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -y|--yes|--non-interactive)
@@ -32,8 +40,22 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --port)
-      CUSTOM_PORT="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+        echo "错误：--port 缺少端口号参数（需为 1024-65535 之间的数字）。" >&2
+        exit 1
+      fi
+      CUSTOM_PORT="$2"
+      validate_port "$CUSTOM_PORT"
       shift 2
+      ;;
+    --port=*)
+      CUSTOM_PORT="${1#--port=}"
+      if [[ -z "$CUSTOM_PORT" ]]; then
+        echo "错误：--port 缺少端口号参数（需为 1024-65535 之间的数字）。" >&2
+        exit 1
+      fi
+      validate_port "$CUSTOM_PORT"
+      shift
       ;;
     --skip-start)
       SKIP_START=1
@@ -50,6 +72,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$CUSTOM_PORT" ]]; then
+  validate_port "$CUSTOM_PORT"
+fi
 
 # Auto-enable non-interactive mode when stdin is not a TTY (e.g. AI Agent / CI)
 if [[ ! -t 0 ]]; then
@@ -140,28 +166,39 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
   fi
 
   if [[ -n "$init_pin" ]]; then
-    CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_INIT_PIN="$init_pin" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
-      node --input-type=module -e "
-        import { initConfig, setPin } from '${PROJECT_DIR}/server/config.mjs';
-        initConfig(process.env.CODEX_LAN_INIT_PIN);
-        setPin(process.env.CODEX_LAN_INIT_PIN);
-        console.log('✓ 初始访问口令已设置（scrypt 加盐哈希存储于 ' + process.env.CODEX_LAN_CONFIG_DIR + '/config.json）');
-      "
+    PROJECT_DIR="$PROJECT_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_INIT_PIN="$init_pin" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
+      node --input-type=module -e '
+        import path from "node:path";
+        import { pathToFileURL } from "node:url";
+        const pin = String(process.env.CODEX_LAN_INIT_PIN || "").trim();
+        if (pin.length < 4 || pin.length > 64) {
+          console.error("错误：访问口令长度需在 4-64 位之间。");
+          process.exit(1);
+        }
+        const { initConfig } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/config.mjs")).href);
+        initConfig(pin);
+        console.log("✓ 初始访问口令已设置（scrypt 加盐哈希存储于 " + process.env.CODEX_LAN_CONFIG_DIR + "/config.json）");
+      '
   else
-    CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
-      node --input-type=module -e "
-        import { initConfig } from '${PROJECT_DIR}/server/config.mjs';
+    PROJECT_DIR="$PROJECT_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
+      node --input-type=module -e '
+        import path from "node:path";
+        import { pathToFileURL } from "node:url";
+        const { initConfig } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/config.mjs")).href);
         initConfig();
-      "
+      '
   fi
 else
   echo "✓ 检测到已有配置文件: ${CONFIG_FILE}（保留现有口令与设置）"
   if [[ -n "$CUSTOM_PORT" ]]; then
-    CODEX_LAN_PORT="$CUSTOM_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" node --input-type=module -e "
-      import { saveConfig } from '${PROJECT_DIR}/server/config.mjs';
-      saveConfig({ port: Number(process.env.CODEX_LAN_PORT) });
-      console.log('✓ 已更新监听端口为: ' + process.env.CODEX_LAN_PORT);
-    "
+    PROJECT_DIR="$PROJECT_DIR" CODEX_LAN_PORT="$CUSTOM_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
+      node --input-type=module -e '
+        import path from "node:path";
+        import { pathToFileURL } from "node:url";
+        const { saveConfig } = await import(pathToFileURL(path.join(process.env.PROJECT_DIR, "server/config.mjs")).href);
+        saveConfig({ port: Number(process.env.CODEX_LAN_PORT) });
+        console.log("✓ 已更新监听端口为: " + process.env.CODEX_LAN_PORT);
+      '
   else
     EFFECTIVE_PORT="$(node -e '
       const fs = require("fs");
@@ -183,17 +220,17 @@ OS_NAME="$(uname -s)"
 if [[ "$OS_NAME" == "Darwin" ]]; then
   CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" "$CLI_BIN" start
 elif [[ "$OS_NAME" == "Linux" ]]; then
-  if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" "$CLI_BIN" install-systemd
   else
     echo "安装完成！当前 Linux 环境未启用 systemd --user，可直接运行以下命令启动服务："
-    echo "  node ${PROJECT_DIR}/server/index.mjs"
-    echo "或使用后台运行：nohup node ${PROJECT_DIR}/server/index.mjs > ${CONFIG_DIR}/logs/stdout.log 2>&1 &"
+    echo "  node \"${PROJECT_DIR}/server/index.mjs\""
+    echo "或使用后台运行：nohup node \"${PROJECT_DIR}/server/index.mjs\" > \"${CONFIG_DIR}/logs/stdout.log\" 2>&1 &"
     exit 0
   fi
 else
   echo "安装完成！运行以下命令启动服务："
-  echo "  node ${PROJECT_DIR}/server/index.mjs"
+  echo "  node \"${PROJECT_DIR}/server/index.mjs\""
   exit 0
 fi
 

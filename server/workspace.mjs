@@ -46,14 +46,20 @@ function detectPreviewKind(name) {
   return 'binary';
 }
 
+function makeStatusError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
 export function listDirectory(targetPath, { showHidden = false, dirsOnly = false } = {}) {
   const resolved = path.resolve(targetPath || os.homedir());
   if (!fs.existsSync(resolved)) {
-    throw new Error(`路径不存在: ${resolved}`);
+    throw makeStatusError(`路径不存在: ${resolved}`, 404);
   }
   const st = fs.statSync(resolved);
   if (!st.isDirectory()) {
-    throw new Error(`不是目录: ${resolved}`);
+    throw makeStatusError(`不是目录: ${resolved}`, 400);
   }
 
   let rawEntries = [];
@@ -116,11 +122,11 @@ export function listDirectory(targetPath, { showHidden = false, dirsOnly = false
 export function readFilePreview(targetPath) {
   const resolved = path.resolve(targetPath || '');
   if (!fs.existsSync(resolved)) {
-    throw new Error('文件不存在');
+    throw makeStatusError('文件不存在', 404);
   }
   const st = fs.statSync(resolved);
   if (!st.isFile()) {
-    throw new Error('目标不是文件');
+    throw makeStatusError('目标不是文件', 400);
   }
 
   const name = path.basename(resolved);
@@ -138,12 +144,19 @@ export function readFilePreview(targetPath) {
 
   const maxBytes = 512 * 1024;
   const readLen = Math.min(st.size, maxBytes);
-  const fd = fs.openSync(resolved, 'r');
-  const buf = Buffer.alloc(readLen);
-  fs.readSync(fd, buf, 0, readLen, 0);
-  fs.closeSync(fd);
+  let buf = Buffer.alloc(0);
+  if (readLen > 0) {
+    const fd = fs.openSync(resolved, 'r');
+    try {
+      const rawBuf = Buffer.alloc(readLen);
+      const bytesRead = fs.readSync(fd, rawBuf, 0, readLen, 0);
+      buf = rawBuf.subarray(0, bytesRead);
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 
-  const sample = buf.subarray(0, Math.min(4096, readLen));
+  const sample = buf.subarray(0, Math.min(4096, buf.length));
   const looksBinary = sample.includes(0);
   if (looksBinary && kind === 'binary') {
     return {
@@ -166,12 +179,12 @@ export function readFilePreview(targetPath) {
 }
 
 export function saveUpload({ name = 'upload.bin', mimeType = 'application/octet-stream', base64 = '' }) {
-  if (!base64) throw new Error('上传内容为空');
+  if (!base64) throw makeStatusError('上传内容为空', 400);
   const cleanB64 = String(base64).replace(/^data:[^;]+;base64,/, '');
   const buf = Buffer.from(cleanB64, 'base64');
-  if (buf.length === 0) throw new Error('上传内容为空');
+  if (buf.length === 0) throw makeStatusError('上传内容为空', 400);
   if (buf.length > 15 * 1024 * 1024) {
-    throw new Error('单个附件不能超过 15 MB');
+    throw makeStatusError('单个附件不能超过 15 MB', 413);
   }
 
   fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
@@ -204,7 +217,7 @@ export function resolveUploadPath(storedName) {
   const base = path.resolve(UPLOADS_DIR);
   const full = path.resolve(base, path.basename(String(storedName || '')));
   if (!full.startsWith(base + path.sep) || !fs.existsSync(full)) {
-    throw new Error('附件不存在');
+    throw makeStatusError('附件不存在', 404);
   }
   return full;
 }

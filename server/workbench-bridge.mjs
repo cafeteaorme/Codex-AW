@@ -3,10 +3,22 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const WORKBENCH_CONFIG_DIR = process.env.CODEX_LAN_CONFIG_DIR
-  ? path.resolve(process.env.CODEX_LAN_CONFIG_DIR)
-  : path.join(os.homedir(), '.config', 'codex-lan');
-const WORKBENCH_CONFIG_PATH = path.join(WORKBENCH_CONFIG_DIR, 'workbench.json');
+const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
+const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,96}$/;
+
+function getSharedConfigDir() {
+  return process.env.AW_SHARED_CONFIG_DIR
+    ? path.resolve(process.env.AW_SHARED_CONFIG_DIR)
+    : path.join(os.homedir(), '.config', 'aw-shared');
+}
+
+function getSharedConfigPath() {
+  return path.join(getSharedConfigDir(), 'config.json');
+}
+
+function getHandoffsDir() {
+  return path.join(getSharedConfigDir(), 'handoffs');
+}
 
 const CODEX_HOME = process.env.CODEX_HOME
   ? path.resolve(process.env.CODEX_HOME)
@@ -52,31 +64,63 @@ function defaultWorkbenchConfig() {
     customDescriptions: {},
     promptTemplates: DEFAULT_PROMPT_TEMPLATES,
     uiPrefs: {
-      palette: 'cobalt',
+      palette: 'obsidian',
       uiStyle: 'pokespire',
     },
   };
 }
 
+function readRawSharedConfig() {
+  const cfgPath = getSharedConfigPath();
+  try {
+    if (!fs.existsSync(cfgPath)) return {};
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRawSharedConfig(next) {
+  const cfgDir = getSharedConfigDir();
+  const cfgPath = getSharedConfigPath();
+  try {
+    if (!fs.existsSync(cfgDir)) {
+      fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    }
+    const tmp = `${cfgPath}.tmp.${process.pid}.${crypto.randomBytes(2).toString('hex')}`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, cfgPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function loadSharedWorkbenchConfig() {
   const base = defaultWorkbenchConfig();
+  const cfgPath = getSharedConfigPath();
   try {
-    if (!fs.existsSync(WORKBENCH_CONFIG_PATH)) return base;
-    const raw = JSON.parse(fs.readFileSync(WORKBENCH_CONFIG_PATH, 'utf8'));
+    if (!fs.existsSync(cfgPath)) return base;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     if (!raw || typeof raw !== 'object') return base;
     return {
       version: 1,
-      pinnedCommands: Array.isArray(raw.pinnedCommands) && raw.pinnedCommands.length
+      pinnedCommands: Array.isArray(raw.pinnedCommands)
         ? raw.pinnedCommands
         : base.pinnedCommands,
       favoriteCapabilities: Array.isArray(raw.favoriteCapabilities) ? raw.favoriteCapabilities : [],
       customDescriptions: raw.customDescriptions && typeof raw.customDescriptions === 'object'
         ? raw.customDescriptions
         : {},
-      promptTemplates: Array.isArray(raw.promptTemplates) && raw.promptTemplates.length
+      promptTemplates: Array.isArray(raw.promptTemplates)
         ? raw.promptTemplates
         : base.promptTemplates,
       uiPrefs: raw.uiPrefs && typeof raw.uiPrefs === 'object' ? raw.uiPrefs : base.uiPrefs,
+      pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : undefined,
+      pinnedWorkspacesUpdatedAt: typeof raw.pinnedWorkspacesUpdatedAt === 'string' ? raw.pinnedWorkspacesUpdatedAt : '',
+      bark: raw.bark && typeof raw.bark === 'object' ? raw.bark : undefined,
+      barkUpdatedAt: typeof raw.barkUpdatedAt === 'string' ? raw.barkUpdatedAt : '',
     };
   } catch {
     return base;
@@ -84,8 +128,10 @@ export function loadSharedWorkbenchConfig() {
 }
 
 export function saveSharedWorkbenchConfig(patch = {}) {
+  const raw = readRawSharedConfig();
   const cur = loadSharedWorkbenchConfig();
   const next = {
+    ...raw,
     version: 1,
     pinnedCommands: Array.isArray(patch.pinnedCommands) ? patch.pinnedCommands.slice(0, 12) : cur.pinnedCommands,
     favoriteCapabilities: Array.isArray(patch.favoriteCapabilities)
@@ -101,17 +147,124 @@ export function saveSharedWorkbenchConfig(patch = {}) {
       ? { ...cur.uiPrefs, ...patch.uiPrefs }
       : cur.uiPrefs,
   };
-  try {
-    if (!fs.existsSync(WORKBENCH_CONFIG_DIR)) {
-      fs.mkdirSync(WORKBENCH_CONFIG_DIR, { recursive: true, mode: 0o700 });
-    }
-    const tmp = `${WORKBENCH_CONFIG_PATH}.tmp.${process.pid}.${crypto.randomBytes(2).toString('hex')}`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, WORKBENCH_CONFIG_PATH);
-  } catch {
-    // Gracefully ignore write failures in restricted environments
+  if (Array.isArray(patch.pinnedWorkspaces)) {
+    next.pinnedWorkspaces = patch.pinnedWorkspaces.slice(0, 30);
+    next.pinnedWorkspacesUpdatedAt = patch.pinnedWorkspacesUpdatedAt || new Date().toISOString();
   }
+  if (patch.bark && typeof patch.bark === 'object') {
+    next.bark = {
+      ...(raw.bark && typeof raw.bark === 'object' ? raw.bark : {}),
+      enabled: Boolean(patch.bark.enabled),
+      url: String(patch.bark.url || '').trim(),
+      sound: String(patch.bark.sound || 'bell').trim(),
+    };
+    next.barkUpdatedAt = patch.barkUpdatedAt || new Date().toISOString();
+  }
+  writeRawSharedConfig(next);
   return next;
+}
+
+export function readSharedSyncFields() {
+  const raw = readRawSharedConfig();
+  return {
+    pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : null,
+    pinnedWorkspacesUpdatedAt: typeof raw.pinnedWorkspacesUpdatedAt === 'string' ? raw.pinnedWorkspacesUpdatedAt : '',
+    bark: raw.bark && typeof raw.bark === 'object' ? raw.bark : null,
+    barkUpdatedAt: typeof raw.barkUpdatedAt === 'string' ? raw.barkUpdatedAt : '',
+  };
+}
+
+export function writeSharedPinnedWorkspaces(pinnedWorkspaces, updatedAt = new Date().toISOString()) {
+  if (!Array.isArray(pinnedWorkspaces)) return false;
+  const raw = readRawSharedConfig();
+  return writeRawSharedConfig({
+    ...raw,
+    pinnedWorkspaces: pinnedWorkspaces.slice(0, 30),
+    pinnedWorkspacesUpdatedAt: updatedAt,
+  });
+}
+
+export function writeSharedBarkConfig(bark, updatedAt = new Date().toISOString()) {
+  if (!bark || typeof bark !== 'object') return false;
+  const raw = readRawSharedConfig();
+  return writeRawSharedConfig({
+    ...raw,
+    bark: {
+      ...(raw.bark && typeof raw.bark === 'object' ? raw.bark : {}),
+      enabled: Boolean(bark.enabled),
+      url: String(bark.url || '').trim(),
+      sound: String(bark.sound || 'bell').trim(),
+    },
+    barkUpdatedAt: updatedAt,
+  });
+}
+
+export function pruneExpiredHandoffs(dir = getHandoffsDir()) {
+  let pruned = 0;
+  try {
+    if (!fs.existsSync(dir)) return 0;
+    const now = Date.now();
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      const fp = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(fp);
+        if (now - st.mtimeMs > HANDOFF_TTL_MS) {
+          fs.unlinkSync(fp);
+          pruned += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return pruned;
+}
+
+export function writeHandoffRecord(record) {
+  if (!record || typeof record !== 'object') {
+    const err = new Error('无效的交接数据');
+    err.status = 400;
+    throw err;
+  }
+  const id = String(record.id || '').trim();
+  if (!HANDOFF_ID_RE.test(id)) {
+    const err = new Error('无效的交接 ID');
+    err.status = 400;
+    throw err;
+  }
+  const dir = getHandoffsDir();
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  pruneExpiredHandoffs(dir);
+  const fp = path.join(dir, `${id}.json`);
+  const tmp = `${fp}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, fp);
+  return record;
+}
+
+export function readHandoffRecord(id) {
+  const cleanId = String(id || '').trim();
+  if (!HANDOFF_ID_RE.test(cleanId)) return null;
+  const fp = path.join(getHandoffsDir(), `${cleanId}.json`);
+  try {
+    if (!fs.existsSync(fp)) return null;
+    const st = fs.statSync(fp);
+    if (Date.now() - st.mtimeMs > HANDOFF_TTL_MS) {
+      try { fs.unlinkSync(fp); } catch {}
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    const createdMs = Date.parse(raw.createdAt || '');
+    if (Number.isFinite(createdMs) && Date.now() - createdMs > HANDOFF_TTL_MS) {
+      try { fs.unlinkSync(fp); } catch {}
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
 }
 
 export function addPromptTemplate({ id = '', title = '', category = '常用', text = '' } = {}) {

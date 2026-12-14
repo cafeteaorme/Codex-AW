@@ -3,20 +3,32 @@ import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { getConfig, isBtwThreadId } from './config.mjs';
+import { getConfig, isBtwThreadId, recordBtwThreadId } from './config.mjs';
 import { notifyCodexEvent } from './notify.mjs';
 
 const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
+    return String(pkg?.version || '1.0.0');
+  } catch {
+    return '1.0.0';
+  }
+})();
 
 const CLIENT_INFO = {
   name: 'codex-lan',
   title: 'Codex AW',
-  version: '1.2.0',
+  version: PKG_VERSION,
 };
 
 const DEFAULT_RPC_TIMEOUT_MS = 45_000;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_STDOUT_BUF_CHARS = 16 * 1024 * 1024;
 
 export function resolveCodexBin() {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
@@ -170,12 +182,64 @@ export class CodexBridge extends EventEmitter {
     this.reconnectTimer = null;
     this.isShuttingDown = false;
     this.connectPromise = null;
+    this._connectEpoch = 0;
+    this._lifecycleTail = Promise.resolve();
+    this._pendingHiddenStarts = 0;
+    this._hiddenThreadIds = new Set();
 
     this.nextId = 1;
     this.pendingRpc = new Map(); // id -> { resolve, reject, timer, method }
     this.pendingServerRequests = new Map(); // String(requestId) -> entry
     this.threadStates = new Map(); // threadId -> live state object
     this.latestRateLimits = null;
+  }
+
+  markHiddenThread(threadId) {
+    if (!threadId) return;
+    this._hiddenThreadIds.add(String(threadId));
+  }
+
+  isHiddenThread(threadId) {
+    if (!threadId) return false;
+    const id = String(threadId);
+    return this._hiddenThreadIds.has(id) || isBtwThreadId(id);
+  }
+
+  _clearPendingApprovals(filterFn = null, source = 'system') {
+    const nowIso = new Date().toISOString();
+    for (const [key, entry] of this.pendingServerRequests.entries()) {
+      if (typeof filterFn === 'function' && !filterFn(entry)) continue;
+      this.pendingServerRequests.delete(key);
+      this.emit('approval_resolved', {
+        requestId: entry.requestId,
+        threadId: entry.threadId,
+        turnId: entry.turnId,
+        itemId: entry.itemId,
+        kind: entry.kind,
+        source,
+        timestamp: nowIso,
+      });
+    }
+  }
+
+  _clearTransientThreadStates() {
+    const nowIso = new Date().toISOString();
+    for (const st of this.threadStates.values()) {
+      st.activeTurnId = null;
+      st.status = 'idle';
+      st.activeFlags = [];
+      st.streamingItems = {};
+      st.updatedAt = nowIso;
+    }
+  }
+
+  _clearThreadVisualState(threadId) {
+    const st = this.threadStates.get(String(threadId || ''));
+    if (!st) return;
+    st.streamingItems = {};
+    st.latestDiff = null;
+    st.plan = null;
+    st.updatedAt = new Date().toISOString();
   }
 
   _ensureThreadState(threadId) {
@@ -279,6 +343,12 @@ export class CodexBridge extends EventEmitter {
     return this.latestRateLimits;
   }
 
+  _enqueueLifecycle(fn) {
+    const run = this._lifecycleTail.then(fn, fn);
+    this._lifecycleTail = run.then(() => {}, () => {});
+    return run;
+  }
+
   async ensureConnected() {
     if (this.state === 'connected' && this.child && !this.child.killed) {
       return this.getStatus();
@@ -287,20 +357,33 @@ export class CodexBridge extends EventEmitter {
   }
 
   async connect(opts = {}) {
-    if (this.connectPromise) return this.connectPromise;
+    if (this.connectPromise && !opts.forceMode) return this.connectPromise;
     this.isShuttingDown = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
-    this.connectPromise = this._connectInternal(opts).finally(() => {
-      this.connectPromise = null;
+    const epoch = opts._epoch ?? ++this._connectEpoch;
+    const p = this._enqueueLifecycle(async () => {
+      if (epoch !== this._connectEpoch || this.isShuttingDown) {
+        return this.getStatus();
+      }
+      if (!opts.forceMode && this.state === 'connected' && this.child && !this.child.killed) {
+        return this.getStatus();
+      }
+      return this._connectInternal(opts, epoch);
+    }).finally(() => {
+      if (this.connectPromise === p) {
+        this.connectPromise = null;
+      }
     });
-    return this.connectPromise;
+    this.connectPromise = p;
+    return p;
   }
 
-  async _connectInternal(opts = {}) {
+  async _connectInternal(opts = {}, epoch = this._connectEpoch) {
+    const isStale = () => epoch !== this._connectEpoch || this.isShuttingDown;
     const cfg = getConfig();
     const forceMode = opts.forceMode || null; // 'daemon' | 'managed' | null
     const envDisableDaemon = process.env.CODEX_LAN_DISABLE_DAEMON === '1';
@@ -320,11 +403,14 @@ export class CodexBridge extends EventEmitter {
             timeout: 8000,
             env: this._buildChildEnv(),
           });
+          if (isStale()) return this.getStatus();
           sockExists = fs.existsSync(sockPath);
         } catch (err) {
           daemonFailure = `daemon start 失败: ${err?.message || err}`;
         }
       }
+
+      if (isStale()) return this.getStatus();
 
       if (sockExists) {
         const proxyArgs = ['app-server', 'proxy'];
@@ -332,9 +418,17 @@ export class CodexBridge extends EventEmitter {
           proxyArgs.push('--sock', sockPath);
         }
         try {
-          await this._spawnAndHandshake(proxyArgs, 'daemon');
+          await this._spawnAndHandshake(proxyArgs, 'daemon', epoch);
+          if (isStale()) {
+            await this._killChild(true);
+            return this.getStatus();
+          }
           return this.getStatus();
         } catch (err) {
+          if (isStale()) {
+            await this._killChild(true);
+            return this.getStatus();
+          }
           daemonFailure = `daemon proxy 连接失败: ${err?.message || err}`;
           await this._killChild(true);
           if (forceMode === 'daemon') {
@@ -349,11 +443,21 @@ export class CodexBridge extends EventEmitter {
       }
     }
 
+    if (isStale()) return this.getStatus();
+
     // Fallback to managed codex app-server child over stdio
     try {
-      await this._spawnAndHandshake(['app-server', '--listen', 'stdio://'], 'managed');
+      await this._spawnAndHandshake(['app-server', '--listen', 'stdio://'], 'managed', epoch);
+      if (isStale()) {
+        await this._killChild(true);
+        return this.getStatus();
+      }
       return this.getStatus();
     } catch (err) {
+      if (isStale()) {
+        await this._killChild(true);
+        return this.getStatus();
+      }
       const msg = err?.message || String(err);
       await this._killChild(true);
       this._setStatus('error', { mode: null, lastError: msg });
@@ -374,8 +478,12 @@ export class CodexBridge extends EventEmitter {
     };
   }
 
-  async _spawnAndHandshake(args, mode) {
+  async _spawnAndHandshake(args, mode, epoch = this._connectEpoch) {
     await this._killChild(true);
+    if (epoch !== this._connectEpoch || this.isShuttingDown) {
+      throw new Error('连接已被新的重连或关闭操作中止');
+    }
+
     this.stdoutBuf = '';
     this.stderrTail = [];
 
@@ -386,17 +494,43 @@ export class CodexBridge extends EventEmitter {
     this.child = child;
     this.mode = mode;
 
-    let earlyExitErr = null;
-    const onEarlyError = (err) => {
-      earlyExitErr = err;
-    };
-    child.once('error', onEarlyError);
+    let handshakeReject = null;
+    let spawnErr = null;
+
+    // Persistent EPIPE / write-error guard on stdin
+    if (child.stdin) {
+      child.stdin.on('error', () => {});
+    }
+
+    // Persistent child error handler (prevents uncaught 'error' event on ENOENT/EACCES/etc.)
+    child.on('error', (err) => {
+      spawnErr = err;
+      if (handshakeReject) {
+        const rejectFn = handshakeReject;
+        handshakeReject = null;
+        rejectFn(err);
+      }
+      if (this.child !== child) return;
+      this.child = null;
+      const reason = `Codex app-server (${mode}) 进程错误: ${err?.message || err}`;
+      this._rejectAllPending(new Error(reason));
+      this._clearPendingApprovals(null, 'disconnect');
+      this._clearTransientThreadStates();
+      if (!this.isShuttingDown && this.state === 'connected') {
+        this._setStatus('reconnecting', { lastError: reason });
+        this._scheduleReconnect();
+      }
+    });
 
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => this._onStdoutData(chunk));
+    child.stdout.on('data', (chunk) => {
+      if (this.child !== child) return;
+      this._onStdoutData(chunk);
+    });
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
+      if (this.child !== child) return;
       const lines = String(chunk).split(/\r?\n/).filter(Boolean);
       for (const l of lines) {
         this.stderrTail.push(l);
@@ -405,26 +539,53 @@ export class CodexBridge extends EventEmitter {
     });
 
     child.on('exit', (code, signal) => {
+      if (handshakeReject) {
+        const rejectFn = handshakeReject;
+        handshakeReject = null;
+        const tail = this.stderrTail.slice(-3).join(' | ');
+        rejectFn(new Error(`Codex app-server (${mode}) 握手期间退出 (code=${code}, signal=${signal})${tail ? `: ${tail}` : ''}`));
+      }
       if (this.child !== child) return;
       this.child = null;
       const tail = this.stderrTail.slice(-3).join(' | ');
       const reason = `Codex app-server (${mode}) 退出 (code=${code}, signal=${signal})${tail ? `: ${tail}` : ''}`;
       this._rejectAllPending(new Error(reason));
+      this._clearPendingApprovals(null, 'disconnect');
+      this._clearTransientThreadStates();
       if (!this.isShuttingDown && this.state === 'connected') {
         this._setStatus('reconnecting', { lastError: reason });
         this._scheduleReconnect();
       }
     });
 
-    const initResp = await this._rawRequest('initialize', {
-      clientInfo: CLIENT_INFO,
-      capabilities: {
-        experimentalApi: true,
-      },
-    }, HANDSHAKE_TIMEOUT_MS);
+    const handshakeAbortPromise = new Promise((_, reject) => {
+      handshakeReject = reject;
+    });
+    if (spawnErr) {
+      handshakeReject = null;
+      throw spawnErr;
+    }
 
-    child.off('error', onEarlyError);
-    if (earlyExitErr) throw earlyExitErr;
+    let initResp;
+    try {
+      initResp = await Promise.race([
+        this._rawRequest('initialize', {
+          clientInfo: CLIENT_INFO,
+          capabilities: {
+            experimentalApi: true,
+          },
+        }, HANDSHAKE_TIMEOUT_MS),
+        handshakeAbortPromise,
+      ]);
+    } finally {
+      handshakeReject = null;
+    }
+
+    if (spawnErr) throw spawnErr;
+    if (epoch !== this._connectEpoch || this.isShuttingDown || this.child !== child) {
+      try { child.kill('SIGTERM'); } catch {}
+      throw new Error('连接已被新的重连或关闭操作中止');
+    }
 
     this._sendRaw({ jsonrpc: '2.0', method: 'initialized' });
     this.serverInfo = initResp || {};
@@ -454,26 +615,50 @@ export class CodexBridge extends EventEmitter {
   }
 
   async reconnect(opts = {}) {
+    this.isShuttingDown = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.reconnectAttempts = 0;
-    await this._killChild(true);
-    this.pendingServerRequests.clear();
-    return this.connect(opts);
+    const epoch = ++this._connectEpoch;
+    // Immediately reject any in-flight RPCs on superseded connection
+    this._rejectAllPending(new Error('连接正在重置'));
+
+    const p = this._enqueueLifecycle(async () => {
+      if (epoch !== this._connectEpoch || this.isShuttingDown) {
+        return this.getStatus();
+      }
+      await this._killChild(true);
+      this._clearPendingApprovals(null, 'reconnect');
+      this._clearTransientThreadStates();
+      if (epoch !== this._connectEpoch || this.isShuttingDown) {
+        return this.getStatus();
+      }
+      return this._connectInternal(opts, epoch);
+    }).finally(() => {
+      if (this.connectPromise === p) {
+        this.connectPromise = null;
+      }
+    });
+    this.connectPromise = p;
+    return p;
   }
 
   async shutdown() {
     this.isShuttingDown = true;
+    this._connectEpoch += 1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this._rejectAllPending(new Error('CodexBridge 已关闭'));
-    this.pendingServerRequests.clear();
-    await this._killChild(false);
-    this._setStatus('disconnected', { mode: null, lastError: null });
+    await this._enqueueLifecycle(async () => {
+      this._clearPendingApprovals(null, 'shutdown');
+      this._clearTransientThreadStates();
+      await this._killChild(false);
+      this._setStatus('disconnected', { mode: null, lastError: null });
+    });
   }
 
   async _killChild(silent = false) {
@@ -555,18 +740,28 @@ export class CodexBridge extends EventEmitter {
 
   _onStdoutData(chunk) {
     this.stdoutBuf += chunk;
+    if (this.stdoutBuf.length > MAX_STDOUT_BUF_CHARS) {
+      console.warn(`[codex-bridge] stdout buffer exceeded ${MAX_STDOUT_BUF_CHARS} chars; resetting buffer`);
+      this.stdoutBuf = '';
+      return;
+    }
+    let offset = 0;
     let idx;
-    while ((idx = this.stdoutBuf.indexOf('\n')) !== -1) {
-      const line = this.stdoutBuf.slice(0, idx).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+    while ((idx = this.stdoutBuf.indexOf('\n', offset)) !== -1) {
+      const line = this.stdoutBuf.slice(offset, idx).trim();
+      offset = idx + 1;
       if (!line) continue;
       let msg;
       try {
         msg = JSON.parse(line);
       } catch {
+        console.warn(`[codex-bridge] ignoring malformed JSON-RPC line: ${line.slice(0, 140)}`);
         continue;
       }
       this._handleIncomingMessage(msg);
+    }
+    if (offset > 0) {
+      this.stdoutBuf = offset >= this.stdoutBuf.length ? '' : this.stdoutBuf.slice(offset);
     }
   }
 
@@ -636,7 +831,7 @@ export class CodexBridge extends EventEmitter {
     this.emit('approval_requested', entry);
 
     // Fire Bark push notification (skip hidden BTW threads)
-    if (!threadId || !isBtwThreadId(threadId)) {
+    if (!threadId || !this.isHiddenThread(threadId)) {
       if (kind === 'user_input') {
         notifyCodexEvent('user_input', {
           title: 'Codex 等待你的回答',
@@ -675,16 +870,43 @@ export class CodexBridge extends EventEmitter {
       case 'thread/reverted':
       case 'thread/compacted':
       case 'thread/settings/updated': {
+        if (method === 'thread/started') {
+          const isTaggedBtw = params?.thread?.serviceName === 'codex-aw-btw'
+            || params?.serviceName === 'codex-aw-btw'
+            || params?.thread?.ephemeral === true
+            || params?.ephemeral === true
+            || this._pendingHiddenStarts > 0
+            || (threadId && this.isHiddenThread(threadId));
+          if (isTaggedBtw) {
+            if (threadId) {
+              this.markHiddenThread(threadId);
+              recordBtwThreadId(threadId);
+            }
+            break;
+          }
+        }
         if (st) {
           if (method === 'thread/status/changed' && params.status) {
             st.status = params.status.type || st.status;
             st.activeFlags = Array.isArray(params.status.activeFlags) ? params.status.activeFlags : [];
           }
+          if (method === 'thread/reverted' || method === 'thread/compacted') {
+            st.streamingItems = {};
+            st.latestDiff = null;
+            st.plan = null;
+            if (method === 'thread/reverted') {
+              st.activeTurnId = null;
+              st.status = 'idle';
+            }
+          }
           if (method === 'thread/deleted') {
             this.threadStates.delete(threadId);
+            this._clearPendingApprovals((e) => e.threadId === threadId, 'thread_deleted');
           } else {
             st.updatedAt = nowIso;
           }
+        } else if (method === 'thread/deleted' && threadId) {
+          this._clearPendingApprovals((e) => e.threadId === threadId, 'thread_deleted');
         }
         this.emit('thread_updated', {
           method,
@@ -716,22 +938,30 @@ export class CodexBridge extends EventEmitter {
         const turn = params.turn || {};
         let finalReplyPreview = '';
         if (st) {
-          if (st.activeTurnId === turn.id || !turn.id) {
-            st.activeTurnId = null;
+          for (const item of Object.values(st.streamingItems)) {
+            if (item.type === 'agentMessage' && item.text) {
+              finalReplyPreview = item.text;
+            }
           }
-          st.status = turn.status === 'failed' ? 'systemError' : 'idle';
+          const isCurrentTurn = st.activeTurnId === turn.id || !turn.id || !st.activeTurnId;
+          if (isCurrentTurn) {
+            st.activeTurnId = null;
+            st.status = turn.status === 'failed' ? 'systemError' : 'idle';
+            st.streamingItems = {};
+          }
           st.lastTurn = {
             id: turn.id || null,
             status: turn.status || 'completed',
             error: turn.error || null,
             completedAt: nowIso,
           };
-          for (const item of Object.values(st.streamingItems)) {
-            if (item.type === 'agentMessage' && item.text) {
-              finalReplyPreview = item.text;
-            }
-          }
           st.updatedAt = nowIso;
+        }
+        if (threadId) {
+          this._clearPendingApprovals(
+            (e) => e.threadId === threadId && (!turn.id || !e.turnId || e.turnId === turn.id),
+            'turn_completed',
+          );
         }
         if (!finalReplyPreview && Array.isArray(turn.items)) {
           for (let i = turn.items.length - 1; i >= 0; i -= 1) {
@@ -750,8 +980,8 @@ export class CodexBridge extends EventEmitter {
           timestamp: nowIso,
         });
 
-        // Bark notification for main threads (skip hidden BTW side-question threads unless failed)
-        if (!isBtwThreadId(threadId)) {
+        // Bark notification for main threads (skip hidden BTW side-question threads)
+        if (!this.isHiddenThread(threadId)) {
           if (turn.status === 'failed') {
             const errMsg = turn.error?.message || '任务执行失败';
             notifyCodexEvent('error', {
@@ -775,16 +1005,28 @@ export class CodexBridge extends EventEmitter {
         const item = params.item || {};
         const itemId = item.id || null;
         if (st && itemId) {
+          const prev = st.streamingItems[itemId] || {};
+          const itemSummary = Array.isArray(item.summary) ? item.summary.join('\n') : '';
+          const itemContent = Array.isArray(item.content) ? item.content.join('\n') : '';
           st.streamingItems[itemId] = {
+            ...prev,
             id: itemId,
-            type: item.type || 'unknown',
-            status: item.status || 'inProgress',
-            text: item.text || '',
-            reasoningSummary: Array.isArray(item.summary) ? item.summary.join('\n') : '',
-            reasoningText: Array.isArray(item.content) ? item.content.join('\n') : '',
-            commandOutput: item.aggregatedOutput || '',
-            fileOutput: '',
-            patch: '',
+            type: item.type || prev.type || 'unknown',
+            status: item.status || prev.status || 'inProgress',
+            text: (typeof item.text === 'string' && item.text.length >= (prev.text || '').length)
+              ? item.text
+              : (prev.text || item.text || ''),
+            reasoningSummary: (itemSummary.length >= (prev.reasoningSummary || '').length)
+              ? itemSummary
+              : (prev.reasoningSummary || itemSummary),
+            reasoningText: (itemContent.length >= (prev.reasoningText || '').length)
+              ? itemContent
+              : (prev.reasoningText || itemContent),
+            commandOutput: (typeof item.aggregatedOutput === 'string' && item.aggregatedOutput.length >= (prev.commandOutput || '').length)
+              ? item.aggregatedOutput
+              : (prev.commandOutput || item.aggregatedOutput || ''),
+            fileOutput: prev.fileOutput || '',
+            patch: prev.patch || '',
             raw: item,
           };
           st.updatedAt = nowIso;
@@ -980,7 +1222,7 @@ export class CodexBridge extends EventEmitter {
         if (this.listenerCount('error') > 0) {
           this.emit('error', payload);
         }
-        if (!payload.willRetry && (!threadId || !isBtwThreadId(threadId))) {
+        if (!payload.willRetry && (!threadId || !this.isHiddenThread(threadId))) {
           notifyCodexEvent('error', {
             title: 'Codex 运行异常',
             body: String(payload.error?.message || '发生未知错误').slice(0, 260),
@@ -1055,6 +1297,7 @@ export class CodexBridge extends EventEmitter {
   }
 
   async startThread(params = {}) {
+    const isHidden = Boolean(params._hiddenBtw || params.serviceName === 'codex-aw-btw' || params.ephemeral === true);
     const wire = compactObject({
       cwd: params.cwd,
       model: params.model || undefined,
@@ -1070,11 +1313,20 @@ export class CodexBridge extends EventEmitter {
       serviceTier: params.serviceTier,
       serviceName: params.serviceName,
     });
-    const res = await this.request('thread/start', wire);
-    if (res?.thread?.id) {
-      this._ensureThreadState(res.thread.id);
+    if (isHidden) this._pendingHiddenStarts += 1;
+    try {
+      const res = await this.request('thread/start', wire);
+      if (res?.thread?.id) {
+        if (isHidden) {
+          this.markHiddenThread(res.thread.id);
+          recordBtwThreadId(res.thread.id);
+        }
+        this._ensureThreadState(res.thread.id);
+      }
+      return res;
+    } finally {
+      if (isHidden) this._pendingHiddenStarts = Math.max(0, this._pendingHiddenStarts - 1);
     }
-    return res;
   }
 
   async resumeThread(threadId, params = {}) {
@@ -1134,8 +1386,10 @@ export class CodexBridge extends EventEmitter {
 
   async deleteThread(threadId) {
     if (!threadId) throw new Error('threadId 不能为空');
-    const res = await this.request('thread/delete', { threadId: String(threadId) });
-    this.threadStates.delete(String(threadId));
+    const tid = String(threadId);
+    const res = await this.request('thread/delete', { threadId: tid });
+    this.threadStates.delete(tid);
+    this._clearPendingApprovals((e) => e.threadId === tid, 'thread_deleted');
     return res;
   }
 
@@ -1146,15 +1400,26 @@ export class CodexBridge extends EventEmitter {
 
   async compactThread(threadId) {
     if (!threadId) throw new Error('threadId 不能为空');
-    return this.request('thread/compact/start', { threadId: String(threadId) });
+    const tid = String(threadId);
+    const res = await this.request('thread/compact/start', { threadId: tid });
+    this._clearThreadVisualState(tid);
+    return res;
   }
 
   async revertThread(threadId, beforeTurnId) {
     if (!threadId || !beforeTurnId) throw new Error('threadId 与 beforeTurnId 不能为空');
-    return this.request('thread/revert', {
-      threadId: String(threadId),
+    const tid = String(threadId);
+    const res = await this.request('thread/revert', {
+      threadId: tid,
       beforeTurnId: String(beforeTurnId),
     });
+    this._clearThreadVisualState(tid);
+    const st = this.threadStates.get(tid);
+    if (st) {
+      st.activeTurnId = null;
+      st.status = 'idle';
+    }
+    return res;
   }
 
   async listLoadedThreads(params = {}) {

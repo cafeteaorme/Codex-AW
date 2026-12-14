@@ -2,6 +2,33 @@ import { getConfig, getNetworkAddresses } from './config.mjs';
 
 const PLACEHOLDER_SEGMENTS = new Set(['title', 'body', 'subtitle', 'content', '这里改成你自己的推送内容', '推送内容']);
 
+function safeDecode(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+export function isBlockedBarkHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  // Block link-local / cloud metadata IPv4 169.254.0.0/16 (including IPv4-mapped IPv6)
+  const ipv4 = h.startsWith('::ffff:') ? h.slice(7) : h;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(ipv4)) return true;
+  if (/^0\.0\.0\.0$/.test(ipv4)) return true;
+  // Block IPv6 link-local fe80::/10
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  if (h === 'metadata.google.internal' || h === 'metadata') return true;
+  return false;
+}
+
+function makeStatusError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
 export function resolvePublicBaseUrl() {
   const cfg = getConfig();
   const explicit = String(cfg.publicBaseUrl || process.env.CODEX_LAN_PUBLIC_URL || '').trim().replace(/\/+$/, '');
@@ -60,10 +87,10 @@ export function normalizeBarkEndpoint(rawUrl) {
 
   // Case B: Standard https://api.day.app/<DEVICE_KEY>[/title/body?...]
   if (segs.length >= 1) {
-    const deviceKey = decodeURIComponent(segs[0]);
-    const rest = segs.slice(1).map((s) => decodeURIComponent(s).toLowerCase());
+    const deviceKey = safeDecode(segs[0]);
+    const rest = segs.slice(1).map((s) => safeDecode(s).toLowerCase());
     const looksLikeStandardKeyUrl = segs.length === 1
-      || (segs.length <= 4 && rest.every((s) => PLACEHOLDER_SEGMENTS.has(s) || segs.length >= 2));
+      || (segs.length <= 4 && rest.every((s) => PLACEHOLDER_SEGMENTS.has(s)));
     if (looksLikeStandardKeyUrl) {
       return {
         endpoint: `${parsed.origin}/${encodeURIComponent(deviceKey)}`,
@@ -126,13 +153,21 @@ export async function sendBark({ title, body, group = 'Codex AW', url = '', soun
       isPushApi: target.isPushApi,
     });
 
+    const parsedEndpoint = new URL(target.endpoint);
+    if (isBlockedBarkHost(parsedEndpoint.hostname)) {
+      return { sent: false, reason: 'blocked_host' };
+    }
+
     const res = await fetch(target.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(6000),
     });
-    return { sent: res.ok, status: res.status };
+    const ok = res.ok;
+    const status = res.status;
+    await res.body?.cancel().catch(() => {});
+    return { sent: ok, status };
   } catch (err) {
     return { sent: false, error: err?.message || String(err) };
   }
@@ -168,7 +203,11 @@ export async function notifyCodexEvent(kind, { title, body, url = '', threadId =
 export async function testBark(customUrl, sound = 'bell') {
   const target = normalizeBarkEndpoint(customUrl);
   if (!target) {
-    throw new Error('Bark 地址需以 https:// 或 http:// 开头');
+    throw makeStatusError('Bark 地址需以 https:// 或 http:// 开头', 400);
+  }
+  const parsedEndpoint = new URL(target.endpoint);
+  if (isBlockedBarkHost(parsedEndpoint.hostname)) {
+    throw makeStatusError('禁止向链路本地或元数据保留地址发送 Bark 测试请求', 400);
   }
   const payload = buildBarkPayload({
     title: 'Codex AW',
@@ -186,8 +225,11 @@ export async function testBark(customUrl, sound = 'bell') {
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) {
-    throw new Error(`Bark 返回 HTTP ${res.status}`);
+  const ok = res.ok;
+  const status = res.status;
+  await res.body?.cancel().catch(() => {});
+  if (!ok) {
+    throw makeStatusError(`Bark 返回 HTTP ${status}`, 502);
   }
   return { ok: true, normalizedEndpoint: target.endpoint };
 }

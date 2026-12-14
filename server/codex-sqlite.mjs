@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 
 const META_CACHE_TTL_MS = 1500;
 const ROLLOUT_CACHE_MAX = 40;
+const ROLLOUT_SYNC_MAX_BYTES = 2 * 1024 * 1024;
+const ROLLOUT_ASYNC_MAX_BYTES = 32 * 1024 * 1024;
 
 let metaCache = {
   dbPath: '',
@@ -95,10 +98,30 @@ function getFileSignature(dbPath) {
 function openReadOnlyDb(dbPath) {
   if (!dbPath || !fs.existsSync(dbPath)) return null;
   try {
-    return new DatabaseSync(dbPath, { readOnly: true });
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 3000;');
+    } catch {}
+    return db;
   } catch {
     return null;
   }
+}
+
+function buildNormalizedTsExpr(cols, prefix = '') {
+  const hasMs = cols.has('updated_at_ms');
+  const hasSec = cols.has('updated_at');
+  const normSec = `CASE WHEN typeof(${prefix}updated_at)='integer' AND ${prefix}updated_at < 100000000000 THEN ${prefix}updated_at * 1000 ELSE ${prefix}updated_at END`;
+  if (hasMs && hasSec) {
+    return `COALESCE(${prefix}updated_at_ms, ${normSec}, 0)`;
+  }
+  if (hasMs) {
+    return `COALESCE(${prefix}updated_at_ms, 0)`;
+  }
+  if (hasSec) {
+    return `COALESCE(${normSec}, 0)`;
+  }
+  return '0';
 }
 
 function getTableColumns(db, tableName) {
@@ -152,7 +175,9 @@ export function readThreadMetaMap(opts = {}) {
   }
 
   const db = openReadOnlyDb(dbPath);
-  if (!db) return new Map();
+  if (!db) {
+    return metaCache.dbPath === dbPath && metaCache.map.size > 0 ? metaCache.map : new Map();
+  }
 
   const map = new Map();
   try {
@@ -213,6 +238,10 @@ export function readThreadMetaMap(opts = {}) {
     metaCache = { dbPath, sig, fetchedAt: now, map };
     return map;
   } catch {
+    // Keep last good snapshot on transient SQLITE_BUSY / read lock errors instead of caching empty map
+    if (metaCache.dbPath === dbPath && metaCache.map.size > 0) {
+      return metaCache.map;
+    }
     return new Map();
   } finally {
     try { db.close(); } catch {}
@@ -248,7 +277,16 @@ export function readSpawnSummaryMap(opts = {}) {
   }
 
   const db = openReadOnlyDb(dbPath);
-  if (!db) return { byParentCount: new Map(), byChildParent: new Map(), byParentChildren: new Map() };
+  if (!db) {
+    if (spawnSummaryCache.dbPath === dbPath && spawnSummaryCache.fetchedAt > 0) {
+      return {
+        byParentCount: spawnSummaryCache.byParentCount,
+        byChildParent: spawnSummaryCache.byChildParent,
+        byParentChildren: spawnSummaryCache.byParentChildren,
+      };
+    }
+    return { byParentCount: new Map(), byChildParent: new Map(), byParentChildren: new Map() };
+  }
 
   const byParentCount = new Map();
   const byChildParent = new Map();
@@ -284,7 +322,7 @@ export function readSpawnSummaryMap(opts = {}) {
       ? 'LEFT JOIN threads t ON t.id = e.child_thread_id'
       : '';
     const orderSql = hasThreads && (threadCols.has('updated_at_ms') || threadCols.has('updated_at'))
-      ? `ORDER BY COALESCE(${threadCols.has('updated_at_ms') ? 't.updated_at_ms' : '0'}, ${threadCols.has('updated_at') ? 't.updated_at * 1000' : '0'}, 0) DESC`
+      ? `ORDER BY ${buildNormalizedTsExpr(threadCols, 't.')} DESC`
       : '';
 
     const rows = db.prepare(`SELECT ${selectFields.join(', ')} FROM thread_spawn_edges e ${joinSql} ${orderSql}`).all();
@@ -317,6 +355,13 @@ export function readSpawnSummaryMap(opts = {}) {
     spawnSummaryCache = { dbPath, sig, fetchedAt: now, byParentCount, byChildParent, byParentChildren };
     return { byParentCount, byChildParent, byParentChildren };
   } catch {
+    if (spawnSummaryCache.dbPath === dbPath && spawnSummaryCache.fetchedAt > 0) {
+      return {
+        byParentCount: spawnSummaryCache.byParentCount,
+        byChildParent: spawnSummaryCache.byChildParent,
+        byParentChildren: spawnSummaryCache.byParentChildren,
+      };
+    }
     return { byParentCount, byChildParent, byParentChildren };
   } finally {
     try { db.close(); } catch {}
@@ -380,7 +425,7 @@ export function readSpawnEdges(threadId, opts = {}) {
       ? 'LEFT JOIN threads t ON t.id = e.child_thread_id'
       : '';
     const orderSql = hasThreads && (threadCols.has('updated_at_ms') || threadCols.has('updated_at'))
-      ? `ORDER BY COALESCE(${threadCols.has('updated_at_ms') ? 't.updated_at_ms' : '0'}, ${threadCols.has('updated_at') ? 't.updated_at * 1000' : '0'}, 0) DESC`
+      ? `ORDER BY ${buildNormalizedTsExpr(threadCols, 't.')} DESC`
       : '';
 
     const childRows = db
@@ -414,6 +459,80 @@ export function readSpawnEdges(threadId, opts = {}) {
   }
 }
 
+function consumeRolloutLine(line, map) {
+  if (!line || !line.includes('turn_id')) return;
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  const turnId = obj?.payload?.turn_id;
+  const ts = obj?.timestamp;
+  if (!turnId || !ts) return;
+  const iso = toIso(ts);
+  if (!iso) return;
+  let rec = map.get(turnId);
+  if (!rec) {
+    rec = { startedAt: '', completedAt: '' };
+    map.set(turnId, rec);
+  }
+  const ptype = obj?.payload?.type;
+  if (ptype === 'task_started' || obj.type === 'turn_context') {
+    if (!rec.startedAt) rec.startedAt = iso;
+  } else if (ptype === 'task_complete' || ptype === 'turn_aborted') {
+    rec.completedAt = iso;
+  } else if (!rec.startedAt) {
+    rec.startedAt = iso;
+  }
+}
+
+function storeRolloutCache(rolloutPath, mtimeMs, map) {
+  if (rolloutTsCache.size >= ROLLOUT_CACHE_MAX) {
+    const oldestKey = rolloutTsCache.keys().next().value;
+    if (oldestKey) rolloutTsCache.delete(oldestKey);
+  }
+  rolloutTsCache.set(rolloutPath, { mtimeMs, turnTimestamps: map });
+}
+
+/**
+ * Non-blocking streaming parser for Codex rollout JSONL timestamps so large
+ * (up to 32 MB) rollout files never block the Node.js event loop.
+ */
+export async function readRolloutTurnTimestampsAsync(rolloutPath) {
+  if (!rolloutPath || typeof rolloutPath !== 'string') return new Map();
+  let st;
+  try {
+    st = await fs.promises.stat(rolloutPath);
+  } catch {
+    return new Map();
+  }
+  if (!st.isFile() || st.size > ROLLOUT_ASYNC_MAX_BYTES) return new Map();
+
+  const cached = rolloutTsCache.get(rolloutPath);
+  if (cached && cached.mtimeMs === st.mtimeMs) {
+    return cached.turnTimestamps;
+  }
+
+  const map = new Map();
+  let stream = null;
+  try {
+    stream = fs.createReadStream(rolloutPath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of rl) {
+      consumeRolloutLine(line, map);
+    }
+    storeRolloutCache(rolloutPath, st.mtimeMs, map);
+    return map;
+  } catch {
+    return map;
+  } finally {
+    if (stream && !stream.destroyed) {
+      try { stream.destroy(); } catch {}
+    }
+  }
+}
+
 /**
  * Optional fallback: extract per-turn timestamps from a Codex rollout JSONL file
  * when RPC turns omit startedAt/completedAt.
@@ -423,48 +542,25 @@ export function readRolloutTurnTimestamps(rolloutPath) {
   try {
     if (!fs.existsSync(rolloutPath)) return new Map();
     const st = fs.statSync(rolloutPath);
-    // Avoid parsing giant rollout files synchronously on hot paths (> 12 MB)
-    if (st.size > 12 * 1024 * 1024) return new Map();
     const cached = rolloutTsCache.get(rolloutPath);
     if (cached && cached.mtimeMs === st.mtimeMs) {
       return cached.turnTimestamps;
+    }
+    // Avoid blocking event loop synchronously on large rollouts (> 2 MB); warm cache asynchronously
+    if (st.size > ROLLOUT_SYNC_MAX_BYTES) {
+      if (st.size <= ROLLOUT_ASYNC_MAX_BYTES) {
+        readRolloutTurnTimestampsAsync(rolloutPath).catch(() => {});
+      }
+      return cached?.turnTimestamps || new Map();
     }
 
     const raw = fs.readFileSync(rolloutPath, 'utf8');
     const map = new Map();
     for (const line of raw.split('\n')) {
-      if (!line || !line.includes('turn_id')) continue;
-      let obj;
-      try {
-        obj = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const turnId = obj?.payload?.turn_id;
-      const ts = obj?.timestamp;
-      if (!turnId || !ts) continue;
-      const iso = toIso(ts);
-      if (!iso) continue;
-      let rec = map.get(turnId);
-      if (!rec) {
-        rec = { startedAt: '', completedAt: '' };
-        map.set(turnId, rec);
-      }
-      const ptype = obj?.payload?.type;
-      if (ptype === 'task_started' || obj.type === 'turn_context') {
-        if (!rec.startedAt) rec.startedAt = iso;
-      } else if (ptype === 'task_complete' || ptype === 'turn_aborted') {
-        rec.completedAt = iso;
-      } else if (!rec.startedAt) {
-        rec.startedAt = iso;
-      }
+      consumeRolloutLine(line, map);
     }
 
-    if (rolloutTsCache.size >= ROLLOUT_CACHE_MAX) {
-      const oldestKey = rolloutTsCache.keys().next().value;
-      if (oldestKey) rolloutTsCache.delete(oldestKey);
-    }
-    rolloutTsCache.set(rolloutPath, { mtimeMs: st.mtimeMs, turnTimestamps: map });
+    storeRolloutCache(rolloutPath, st.mtimeMs, map);
     return map;
   } catch {
     return new Map();
@@ -473,7 +569,7 @@ export function readRolloutTurnTimestamps(rolloutPath) {
 
 /**
  * Lightweight 3s read-only poll watching ~/.codex/state_5.sqlite (+ WAL) for
- * threads created or updated by Desktop Codex App or CLI.
+ * threads created, updated, or deleted by Desktop Codex App or CLI.
  */
 export function createCodexSqliteWatcher(onChange, opts = {}) {
   const intervalMs = Math.max(1000, Number(opts.intervalMs || 3000));
@@ -482,6 +578,8 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
   let lastSig = '';
   let lastCount = -1;
   let lastMaxUpdatedMs = -1;
+  let lastTopDigest = '';
+  let lastTopMap = new Map(); // id -> ts
   let initialized = false;
 
   const querySnapshot = () => {
@@ -492,11 +590,7 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
       const cols = getTableColumns(db, 'threads');
       if (!cols.has('id')) return null;
 
-      const tsExpr = cols.has('updated_at_ms') && cols.has('updated_at')
-        ? 'COALESCE(updated_at_ms, updated_at * 1000, 0)'
-        : (cols.has('updated_at_ms')
-            ? 'COALESCE(updated_at_ms, 0)'
-            : (cols.has('updated_at') ? 'COALESCE(updated_at * 1000, 0)' : '0'));
+      const tsExpr = buildNormalizedTsExpr(cols);
 
       const agg = db
         .prepare(`SELECT COUNT(*) AS cnt, COALESCE(MAX(${tsExpr}), 0) AS max_ts FROM threads`)
@@ -504,16 +598,37 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
       const count = Number(agg?.cnt || 0);
       const maxUpdatedMs = Number(agg?.max_ts || 0);
 
+      const topRows = db
+        .prepare(`SELECT id, ${tsExpr} AS ts FROM threads ORDER BY ts DESC, id ASC LIMIT 50`)
+        .all();
+      const topMap = new Map();
+      const digestParts = [];
+      for (const r of topRows) {
+        const id = String(r.id || '').trim();
+        if (!id) continue;
+        const ts = Number(r.ts || 0);
+        topMap.set(id, ts);
+        digestParts.push(`${id}:${ts}`);
+      }
+      const topDigest = digestParts.join('|');
+
       let changedIds = [];
-      if (initialized && (maxUpdatedMs > lastMaxUpdatedMs || count !== lastCount)) {
-        const sinceMs = Math.max(0, lastMaxUpdatedMs);
-        const rows = db
-          .prepare(`SELECT id FROM threads WHERE ${tsExpr} > ? ORDER BY ${tsExpr} DESC LIMIT 30`)
-          .all(sinceMs);
-        changedIds = rows.map((r) => String(r.id || '')).filter(Boolean);
+      if (initialized) {
+        const changedSet = new Set();
+        for (const [id, ts] of topMap.entries()) {
+          if (!lastTopMap.has(id) || lastTopMap.get(id) !== ts) {
+            changedSet.add(id);
+          }
+        }
+        for (const id of lastTopMap.keys()) {
+          if (!topMap.has(id)) {
+            changedSet.add(id);
+          }
+        }
+        changedIds = [...changedSet].slice(0, 30);
       }
 
-      return { count, maxUpdatedMs, changedIds };
+      return { count, maxUpdatedMs, topDigest, topMap, changedIds };
     } catch {
       return null;
     } finally {
@@ -535,12 +650,18 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
       initialized = true;
       lastCount = snap.count;
       lastMaxUpdatedMs = snap.maxUpdatedMs;
+      lastTopDigest = snap.topDigest;
+      lastTopMap = snap.topMap;
       return;
     }
 
-    const changed = snap.count !== lastCount || snap.maxUpdatedMs !== lastMaxUpdatedMs;
+    const changed = snap.count !== lastCount
+      || snap.maxUpdatedMs !== lastMaxUpdatedMs
+      || snap.topDigest !== lastTopDigest;
     lastCount = snap.count;
     lastMaxUpdatedMs = snap.maxUpdatedMs;
+    lastTopDigest = snap.topDigest;
+    lastTopMap = snap.topMap;
 
     if (changed && typeof onChange === 'function') {
       // Invalidate local meta cache so subsequent API reads immediately see fresh data

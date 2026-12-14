@@ -566,6 +566,8 @@ button {
   display: flex;
   overflow: hidden;
   padding-top: var(--safe-top);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
   background: var(--ps-ambient), var(--bg);
 }
 
@@ -2208,6 +2210,11 @@ body.popover-open .perm-banner {
   transition: transform 0.2s ease;
 }
 
+.lightbox-overlay img:not([src]),
+.lightbox-overlay img[src=""] {
+  display: none;
+}
+
 .lightbox-bar {
   position: fixed;
   top: calc(14px + var(--safe-top));
@@ -3578,9 +3585,6 @@ body.composer-extras-open .scroll-bottom-btn {
 
 /* --- v2.4.2 Unified Workbench Popover (Refined & Classic Dual-Style + Clear 3-Tier Hierarchy) --- */
 @media (max-width: 520px) {
-  #tplBtn {
-    display: none;
-  }
   .composer-meta-row {
     gap: 4px;
   }
@@ -5500,6 +5504,9 @@ mark.chat-search-hit.is-current {
   top: calc(100% + 6px);
   right: 0;
   width: 214px;
+  max-height: calc(var(--vv-height) - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   border-radius: 13px;
   background: var(--bg-popover);
@@ -6066,7 +6073,7 @@ mark.chat-search-hit.is-current {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 46dvh;
+  max-height: min(42dvh, calc(var(--vv-height) * 0.38));
   overflow-y: auto;
   z-index: 20;
 }
@@ -6360,10 +6367,55 @@ mark.chat-search-hit.is-current {
   overflow-y: auto;
 }
 .diff-line {
-  display: block;
-  padding: 0 12px;
+  display: flex;
+  align-items: flex-start;
+  padding: 0 12px 0 0;
   white-space: pre;
   min-width: max-content;
+}
+.diff-ln {
+  flex: 0 0 38px;
+  padding: 0 6px 0 4px;
+  text-align: right;
+  color: var(--text-dim, var(--text-muted));
+  opacity: 0.6;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.diff-ln.new {
+  border-right: 1px solid var(--border);
+  margin-right: 10px;
+}
+.diff-code {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.codex-diff-pre.is-wrapped {
+  overflow-x: hidden;
+}
+.codex-diff-pre.is-wrapped .diff-line {
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.codex-diff-pre.is-wrapped .diff-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.diff-trunc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-family: var(--font-sans, inherit);
+  font-size: 12px;
+  color: var(--text-muted);
 }
 .diff-line.add {
   background: var(--tok-add-bg);
@@ -6750,13 +6802,20 @@ body.composer-extras-open .scroll-bottom-btn {
     padding: 0 9px;
   }
   .conn-mode-pill {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-    min-height: 44px;
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    min-height: 38px;
     padding: 0;
+    border-radius: 10px;
     justify-content: center;
     flex-shrink: 0;
+  }
+  .topbar .icon-btn {
+    width: 38px;
+    min-width: 38px;
+    height: 38px;
+    min-height: 38px;
   }
   .conn-mode-pill .conn-label {
     display: none;
@@ -6850,12 +6909,13 @@ body.composer-extras-open .scroll-bottom-btn {
   }
   .codex-controls-scroll .composer-model-trigger {
     min-height: 38px;
-    padding: 0 7px;
-    gap: 4px;
-    max-width: 146px;
+    padding: 0 8px;
+    gap: 5px;
+    max-width: 210px;
+    flex-shrink: 0;
   }
   .codex-controls-scroll .composer-model-trigger .model-tier-name {
-    max-width: 78px;
+    max-width: 124px;
   }
   .composer-policy-trigger {
     min-height: 38px;
@@ -8101,4 +8161,228 @@ a.md-local-http-link {
   font-size: 12px;
   color: var(--text-muted);
   line-height: 1.4;
+}
+
+/* ==========================================================================
+   Codex AW v1.4.0 — 6-Viewport Hardening, Tier-S/A UX & Final Coarse Cascade
+   ========================================================================== */
+
+/* Workspace quick card icon gap */
+.ws-card-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+}
+.ws-card-head .ico {
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+.ws-card-head > span:first-of-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Full-Auto Danger Red Border on Composer Box */
+.composer-box.composer-danger-auto {
+  border-top: 2px solid var(--danger);
+  box-shadow: 0 -2px 10px var(--danger-soft);
+}
+
+/* Slim 2px Context-Window Hairline Progress Bar */
+.ctx-progress-bar {
+  width: 100%;
+  height: 2px;
+  margin-bottom: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.ctx-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.28s ease, background-color 0.2s ease;
+}
+.ctx-progress-fill.is-warn {
+  background: var(--confirm);
+}
+.ctx-progress-fill.is-danger {
+  background: var(--danger);
+}
+.composer-ctx-readout.is-warn {
+  color: var(--confirm);
+}
+.composer-ctx-readout.is-danger {
+  color: var(--danger);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Approval Card Submitting State + Inline File List & Diff Preview */
+.approval-card.is-submitting {
+  opacity: 0.72;
+}
+.approval-card.is-submitting button:disabled,
+.approval-card.is-submitting input:disabled {
+  cursor: wait;
+  opacity: 0.68;
+}
+.approval-file-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.approval-diff-preview {
+  max-height: 180px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+
+/* Diff Wrap Toggle Active State */
+.diff-toolbar .btn.active,
+.git-file-diff-toolbar .btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+/* Voice Dictation Recording Pulse */
+.voice-btn.is-recording {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+}
+
+/* Live Turn Elapsed Timer & Optimistic User Bubble */
+.turn-elapsed-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  font-variant-numeric: tabular-nums;
+}
+.msg-optimistic .msg-bubble {
+  opacity: 0.86;
+}
+.msg-sending-tag {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 0 4px;
+}
+
+/* Cmd+K Universal Command Palette Mode Chips & Digest Pre */
+.cmd-palette-modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.global-search-item.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.digest-pre {
+  max-height: 58dvh;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* Landscape (844x390) Welcome Hero & Approval Cap so Primary CTAs Stay Above the Fold */
+@media (max-height: 500px) and (orientation: landscape) {
+  .approval-banner {
+    max-height: min(38dvh, calc(var(--vv-height) * 0.36));
+    padding: 6px 10px;
+  }
+  .empty-state {
+    padding: 12px 14px;
+  }
+  .empty-state .empty-logo {
+    width: 36px !important;
+    height: 36px !important;
+    border-radius: 10px !important;
+    margin-bottom: 6px !important;
+  }
+  .empty-state h2 {
+    font-size: 16px;
+    margin: 0 0 4px;
+  }
+  .empty-state p {
+    font-size: 12.5px;
+    margin: 2px auto 10px !important;
+    line-height: 1.4;
+  }
+  .ws-grid {
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .ws-card {
+    padding: 8px 10px;
+  }
+}
+
+/* Final Mobile & Landscape Input Font-Size Guard (>= 16px prevents iOS Safari auto-zoom) */
+@media (pointer: coarse), (max-width: 820px), (max-height: 500px) and (orientation: landscape) {
+  .lock-input,
+  .composer-textarea,
+  .composer-box .composer-textarea,
+  #promptInput,
+  #btwPanelInput,
+  #sidebarSearch,
+  #chatSearchInput,
+  #fileFuzzyInput,
+  #toolsSearchInput,
+  #skillPopoverSearch,
+  #tplPopoverSearch,
+  .question-free-input,
+  .global-search-input {
+    font-size: 16px;
+  }
+}
+
+/* Final Coarse-Pointer Touch Target Authority (MUST come after ALL width/height media queries!) */
+@media (pointer: coarse) {
+  #openSidebarBtn,
+  #toggleRightBtn,
+  #connModePill,
+  #sessionMoreBtn,
+  .topbar .icon-btn,
+  .sidebar-top .icon-btn,
+  .right-head .icon-btn,
+  .modal-head .icon-btn,
+  .composer-bar-btn,
+  .send-btn,
+  .stop-btn {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .codex-controls-scroll .composer-model-trigger,
+  .composer-model-trigger,
+  .composer-policy-trigger,
+  .question-opt-btn,
+  .codex-card-head,
+  .approval-actions .btn,
+  .sidebar-new-btn,
+  .session-more-item,
+  .steps-banner-head {
+    min-height: 44px;
+  }
+  .composer-textarea,
+  #promptInput {
+    min-height: 44px;
+  }
 }
