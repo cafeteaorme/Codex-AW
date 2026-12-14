@@ -58,6 +58,12 @@ import {
   getCompactGitDiffSnippet,
   listGitWorkspaceFiles,
 } from './git-inspector.mjs';
+import {
+  buildNetworkContext,
+  inspectLocalFileMeta,
+  serveLocalBrowseFile,
+  proxyLocalHttpService,
+} from './local-link-bridge.mjs';
 
 const {
   getWorkbenchState,
@@ -106,6 +112,7 @@ function computeServerBuildHash() {
     'js/app.js',
     'js/codex-render.js',
     'js/markdown.js',
+    'js/local-link-runtime.js',
     'js/icons.js',
     'js/pokespire-ui.js',
     'js/sfx.js',
@@ -1675,6 +1682,8 @@ async function handleApi(req, res, urlObj) {
   // --- Public Endpoints ---
 
   if (p === '/api/health' && method === 'GET') {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
     const status = codexBridge.getStatus();
     return sendJson(res, 200, {
       ok: true,
@@ -2588,6 +2597,42 @@ async function handleApi(req, res, urlObj) {
     }
     const preview = readFilePreview(target);
     return sendJson(res, 200, { ok: true, ...preview });
+  }
+
+  // --- Network Context, Path-Preserving Local File Browse & Loopback Proxy ---
+  if (p === '/api/network/context' && method === 'GET') {
+    const cfg = getConfig();
+    return sendJson(res, 200, buildNetworkContext(req, { port: cfg.port || 8788, service: 'codex-aw' }));
+  }
+
+  if (p === '/api/fs/meta' && method === 'GET') {
+    const cfg = getConfig();
+    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const target = urlObj.searchParams.get('path') || '';
+    const meta = inspectLocalFileMeta(target, extraRoots);
+    return sendJson(res, meta.ok ? 200 : (meta.statusCode || 400), meta);
+  }
+
+  if (p.startsWith('/api/fs/browse/') && (method === 'GET' || method === 'HEAD')) {
+    const cfg = getConfig();
+    const extraRoots = [cfg.defaultCwd, ...(cfg.pinnedWorkspaces || [])].filter(Boolean);
+    const subPath = p.slice('/api/fs/browse/'.length);
+    const download = urlObj.searchParams.get('download') === '1';
+    return serveLocalBrowseFile(req, res, subPath, extraRoots, { download });
+  }
+
+  {
+    const proxyMatch = p.match(/^\/api\/local-proxy\/(\d+)(\/.*)?$/);
+    if (proxyMatch) {
+      const portStr = proxyMatch[1];
+      const restPath = proxyMatch[2];
+      if (!restPath) {
+        res.writeHead(302, { Location: `${portStr}/${urlObj.search || ''}` });
+        return res.end();
+      }
+      const cfg = getConfig();
+      return proxyLocalHttpService(req, res, portStr, restPath, urlObj.search, { selfPort: cfg.port || 8788 });
+    }
   }
 
   if (p === '/api/workspace/fuzzy' && method === 'GET') {

@@ -8,6 +8,15 @@ import { escapeHtml, renderMarkdown } from './markdown.js';
 import { sfx } from './sfx.js';
 import { initPokespireUI, SpireUIStack, syncSlidingTabs, triggerStagePush } from './pokespire-ui.js';
 import {
+  initLocalLinkRuntime,
+  onNetworkContextChange,
+  refreshNetworkContext,
+  renderNetworkSettingsSectionHtml,
+  bindNetworkSettingsSection,
+  syncSidebarNetworkBadge,
+  openLocalFile,
+} from './local-link-runtime.js';
+import {
   extractTokenUsageSummary,
   formatNumberCompact,
   formatTimeAgo,
@@ -21,7 +30,7 @@ import {
   renderToolsTabHtml,
 } from './codex-render.js';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 const SORT_LABELS = {
   active_pinned_updated: '置顶 + 活跃优先',
@@ -3186,34 +3195,7 @@ async function openChangelogModal() {
 }
 
 async function openFilePreviewModal(filePath) {
-  openModal(filePath.split('/').pop() || '文件预览', '<div class="empty-hint">正在加载文件内容...</div>');
-  try {
-    const res = await api(`api/workspace/file?path=${encodeURIComponent(filePath)}`);
-    const body = $('modalBody');
-    if ((res.kind === 'image' || res.isImage) && res.rawUrl) {
-      body.innerHTML = `<img src="${escapeHtml(res.rawUrl)}" alt="${escapeHtml(filePath)}" style="max-width:100%;border-radius:10px;display:block;margin:0 auto;" />`;
-      return;
-    }
-    if (res.kind === 'binary') {
-      body.innerHTML = `<div class="empty-hint">二进制文件（${escapeHtml(res.mimeType || 'binary')}，${formatNumberCompact(res.size)} B），不支持文本预览。</div>`;
-      return;
-    }
-    const ext = filePath.split('.').pop()?.toLowerCase() || 'text';
-    const content = res.content ?? res.text ?? '';
-    body.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-        <span style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);word-break:break-all;">${escapeHtml(filePath)}</span>
-        <button type="button" class="btn btn-primary btn-xs" id="previewInsertPathBtn">@引用到输入框</button>
-      </div>
-      <div class="md-body">${renderMarkdown(`\`\`\`${ext}\n${content}\n\`\`\``)}</div>
-    `;
-    body.querySelector('#previewInsertPathBtn')?.addEventListener('click', () => {
-      insertTextIntoComposer(`@${filePath} `);
-      closeModal();
-    });
-  } catch (err) {
-    $('modalBody').innerHTML = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
-  }
+  return openLocalFile(filePath);
 }
 
 function openNewPromptTemplateModal() {
@@ -3283,6 +3265,13 @@ function openSettingsModal() {
   openModal(
     '工作台与外观设置',
     `
+      <div class="inspector-section">
+        <div class="inspector-section-head">
+          <span class="inspector-section-title">${ico('globe', 'ico-sm')} 网络连接与本地链接路由（内网 / NAS / 外网）</span>
+        </div>
+        ${renderNetworkSettingsSectionHtml()}
+      </div>
+
       <div class="inspector-section">
         <div class="inspector-section-head">
           <span class="inspector-section-title">${ico('palette', 'ico-sm')} 主题配色（5 套 Theme 官配）</span>
@@ -3422,6 +3411,7 @@ function openSettingsModal() {
       </div>
     `,
     (body) => {
+      bindNetworkSettingsSection(body);
       body.querySelectorAll('[data-set-palette]').forEach((btn) => {
         btn.addEventListener('click', () => {
           applyAppearance({ palette: btn.dataset.setPalette }, true);
@@ -4142,6 +4132,7 @@ function bindEvents() {
     if (window.innerWidth <= 1024 && state.rightOpen) setRightPaneOpen(false);
   });
   $('openSettingsBtn')?.addEventListener('click', () => openSettingsModal());
+  $('sidebarNetPill')?.addEventListener('click', () => { sfx.tap(); openSettingsModal(); });
   $('refreshSidebarBtn')?.addEventListener('click', async () => {
     sfx.tap();
     await Promise.all([loadThreads(), loadRateLimits()]);
@@ -5372,6 +5363,27 @@ async function bootAuthenticatedApp() {
   await Promise.all([loadModels(), loadWorkspaces(), loadThreads(), loadRateLimits(), loadToolsData()]);
   connectSse();
   startPeerPolling();
+  initLocalLinkRuntime({
+    api,
+    openModal,
+    closeModal,
+    openLightbox,
+    showToast,
+    sfxTap: () => sfx.tap(),
+    onOpenDir: async (dirPath) => {
+      setRightPaneOpen(true, 'files');
+      await loadWorkspaceTree(dirPath);
+    },
+    onInsertCite: (fp) => {
+      insertTextIntoComposer(`@${fp} `);
+      showToast('已将路径引用到输入框');
+    },
+    onOpenConv: async (threadId) => {
+      await openThread(threadId);
+    },
+  });
+  onNetworkContextChange(() => syncSidebarNetworkBadge($('sidebarNetPill')));
+  syncSidebarNetworkBadge($('sidebarNetPill'));
 
   const handledDeepLink = await handleBootDeepLinks();
   // Auto-open most recent thread on desktop if none selected and no deep link took over
@@ -5411,6 +5423,7 @@ async function init() {
         connectSse();
       }
       silentForegroundRecovery();
+      refreshNetworkContext({ force: true });
     }
   });
   window.addEventListener('hashchange', () => {

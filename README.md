@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（v1.2.1）
+## 核心特性（v1.3.0）
 
 ### 1. 原生 `codex app-server` 双模直连引擎
 - **共享 Daemon 优先 + 自动回退**：优先经由 `codex app-server proxy` 接入宿主机共享 `codex app-server daemon`（多端实时共享线程状态），若未启动或手动关闭则自动回退到独立托管 `codex app-server --listen stdio://`，并支持一键重连与连接态实时显示。

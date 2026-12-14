@@ -1,4 +1,4 @@
-const CACHE = 'codex-lan-v1.2.1';
+const CACHE = 'codex-lan-v1.3.0';
 const SHELL = [
   './',
   './css/app.css',
@@ -8,6 +8,7 @@ const SHELL = [
   './js/pokespire-ui.js',
   './js/spire-update-guard.js',
   './js/markdown.js',
+  './js/local-link-runtime.js',
   './js/codex-render.js',
   './js/app.js',
   './icon.svg',
