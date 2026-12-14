@@ -2,6 +2,63 @@
 import { ico } from './icons.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
+const MIN_VALID_MSG_TS = Date.UTC(2005, 0, 1);
+
+export function normalizeTimestampMs(isoOrMs) {
+  if (isoOrMs === null || isoOrMs === undefined || isoOrMs === '') return 0;
+  const ts = typeof isoOrMs === 'number'
+    ? (isoOrMs > 0 && isoOrMs < 1e12 ? isoOrMs * 1000 : isoOrMs)
+    : Date.parse(String(isoOrMs));
+  return Number.isFinite(ts) && ts >= MIN_VALID_MSG_TS ? ts : 0;
+}
+
+export function formatMsgTime(isoOrMs) {
+  const ms = normalizeTimestampMs(isoOrMs);
+  if (!ms) return null;
+  const d = new Date(ms);
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const y = d.getFullYear();
+  const mo = pad2(d.getMonth() + 1);
+  const dy = pad2(d.getDate());
+  const hh = pad2(d.getHours());
+  const mm = pad2(d.getMinutes());
+  const ss = pad2(d.getSeconds());
+
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startYesterday = startToday - 86400000;
+  const isToday = ms >= startToday;
+  const isYesterday = !isToday && ms >= startYesterday;
+  const sameYear = y === now.getFullYear();
+
+  const short = isToday
+    ? `${hh}:${mm}`
+    : sameYear
+      ? `${mo}-${dy} ${hh}:${mm}`
+      : `${y}-${mo}-${dy} ${hh}:${mm}`;
+  const full = `${y}-${mo}-${dy} ${hh}:${mm}:${ss}`;
+  const dayKey = `${y}-${mo}-${dy}`;
+  const dayLabel = isToday
+    ? '今天'
+    : isYesterday
+      ? '昨天'
+      : sameYear
+        ? `${d.getMonth() + 1}月${d.getDate()}日`
+        : `${y}年${d.getMonth() + 1}月${d.getDate()}日`;
+
+  return { short, full, dayKey, dayLabel };
+}
+
+function stripInlineMarkdown(raw) {
+  return String(raw || '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_`]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function formatTimeAgo(isoOrMs) {
   if (!isoOrMs) return '';
   const ts = typeof isoOrMs === 'number'
@@ -139,9 +196,12 @@ export function extractTokenUsageSummary(tokenUsage) {
   const output = Number(total.outputTokens ?? total.output_tokens ?? 0);
   const reasoning = Number(total.reasoningOutputTokens ?? total.reasoning_output_tokens ?? 0);
   const sum = Number(total.totalTokens ?? total.total_tokens ?? (input + output));
+  if (!Number.isFinite(sum) || sum <= 0) return null;
   const ctxWindow = Number(tokenUsage.modelContextWindow ?? tokenUsage.model_context_window ?? 0);
   const lastTotal = last ? Number(last.totalTokens ?? last.total_tokens ?? last.inputTokens ?? last.input_tokens ?? 0) : sum;
-  const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((lastTotal / ctxWindow) * 100)) : null;
+  const ctxPct = ctxWindow > 0 && lastTotal > 0 ? Math.min(100, Math.round((lastTotal / ctxWindow) * 100)) : null;
+  const source = String(tokenUsage.source || '');
+  const isTotalOnly = source === 'sqlite' && input === 0 && output === 0 && cached === 0 && reasoning === 0;
   return {
     input,
     cached,
@@ -150,6 +210,8 @@ export function extractTokenUsageSummary(tokenUsage) {
     total: sum,
     ctxWindow,
     ctxPct,
+    source,
+    isTotalOnly,
   };
 }
 
@@ -197,14 +259,21 @@ export function renderRateLimitPopoverHtml(rateLimits, tokenUsage) {
     : '<div class="empty-hint">暂无账号限额窗口数据（等待 Codex 上报或点击刷新）</div>';
 
   const tokHtml = tok
-    ? `
-      <div class="token-stat-grid" style="margin-top:10px;">
-        <div class="token-stat-cell"><div class="token-stat-label">总计</div><div class="token-stat-val">${formatNumberCompact(tok.total)}</div></div>
-        <div class="token-stat-cell"><div class="token-stat-label">缓存命中</div><div class="token-stat-val">${formatNumberCompact(tok.cached)}</div></div>
-        <div class="token-stat-cell"><div class="token-stat-label">输入</div><div class="token-stat-val">${formatNumberCompact(tok.input)}</div></div>
-        <div class="token-stat-cell"><div class="token-stat-label">输出/推理</div><div class="token-stat-val">${formatNumberCompact(tok.output + tok.reasoning)}</div></div>
-      </div>
-    `
+    ? (tok.isTotalOnly
+      ? `
+        <div class="token-stat-grid" style="margin-top:10px;">
+          <div class="token-stat-cell"><div class="token-stat-label">累计 Token</div><div class="token-stat-val">${formatNumberCompact(tok.total)}</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">统计来源</div><div class="token-stat-val" style="font-size:12.5px;">SQLite 历史</div></div>
+        </div>
+      `
+      : `
+        <div class="token-stat-grid" style="margin-top:10px;">
+          <div class="token-stat-cell"><div class="token-stat-label">总计</div><div class="token-stat-val">${formatNumberCompact(tok.total)}</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">缓存命中</div><div class="token-stat-val">${formatNumberCompact(tok.cached)}</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">输入</div><div class="token-stat-val">${formatNumberCompact(tok.input)}</div></div>
+          <div class="token-stat-cell"><div class="token-stat-label">输出/推理</div><div class="token-stat-val">${formatNumberCompact(tok.output + tok.reasoning)}</div></div>
+        </div>
+      `)
     : '';
 
   return `
@@ -398,11 +467,36 @@ function extractUserItemContent(item) {
   return { text: texts.join('\n').trim(), images, files };
 }
 
-function renderSingleCodexItem(item, collapseAll, expandedMap) {
+function renderTimeChipHtml(timeInfo) {
+  if (!timeInfo) return '';
+  return `<button type="button" class="msg-time-chip" data-action="toggle-msg-time" data-short-time="${escapeHtml(timeInfo.short)}" data-full-time="${escapeHtml(timeInfo.full)}" title="${escapeHtml(timeInfo.full)}">${ico('clock', 'ico-xs')}<span>${escapeHtml(timeInfo.short)}</span></button>`;
+}
+
+function isProcessItemType(type) {
+  return type !== 'userMessage' && type !== 'agentMessage';
+}
+
+function isProcessItemRunning(item) {
+  return item?.status === 'inProgress' || item?.status === 'running';
+}
+
+function isProcessItemErrored(item) {
+  if (!item) return false;
+  if (item.status === 'failed' || item.status === 'error') return true;
+  if (item.error) return true;
+  const exitCode = item.exitCode ?? item.raw?.exitCode;
+  if (item.type === 'commandExecution' && exitCode !== undefined && exitCode !== null && Number(exitCode) > 0) {
+    return true;
+  }
+  return false;
+}
+
+function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo = null) {
   if (!item || typeof item !== 'object') return '';
   const type = item.type || 'unknown';
   const itemId = String(item.id || `${type}_${Math.random().toString(36).slice(2, 7)}`);
-  const isRunning = item.status === 'inProgress' || item.status === 'running';
+  const isRunning = isProcessItemRunning(item);
+  const timeChipHtml = renderTimeChipHtml(timeInfo);
 
   // User message
   if (type === 'userMessage') {
@@ -425,7 +519,8 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
           ${fileHtml}
           <div class="msg-user-text">${escapeHtml(text)}</div>
         </div>
-        <div class="msg-actions">
+        <div class="msg-actions msg-actions-user">
+          ${timeChipHtml}
           <button type="button" class="msg-act-btn" data-action="copy-text" data-text="${escapeHtml(text)}" title="复制消息">${ico('copy', 'ico-xs')}</button>
           <button type="button" class="msg-act-btn" data-action="quote-text" data-text="${escapeHtml(text)}" title="引用到输入框">${ico('quote', 'ico-xs')}</button>
         </div>
@@ -437,16 +532,20 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
   if (type === 'agentMessage') {
     const text = String(item.text || '');
     if (!text.trim() && !isRunning) return '';
+    const hasActions = (!isRunning && text.trim()) || Boolean(timeChipHtml);
     return `
       <div class="msg-assistant-wrap" data-item-id="${escapeHtml(itemId)}">
         <div class="msg-bubble msg-assistant md-body">
           ${text.trim() ? renderMarkdown(text) : '<span class="muted">正在生成回复...</span>'}
           ${isRunning ? '<span class="stream-cursor" aria-hidden="true"></span>' : ''}
         </div>
-        ${!isRunning && text.trim() ? `
+        ${hasActions ? `
           <div class="msg-actions">
-            <button type="button" class="msg-act-btn" data-action="copy-text" data-text="${escapeHtml(text)}" title="复制回复">${ico('copy', 'ico-xs')}<span>复制</span></button>
-            <button type="button" class="msg-act-btn" data-action="quote-text" data-text="${escapeHtml(text.slice(0, 600))}" title="引用">${ico('quote', 'ico-xs')}</button>
+            ${!isRunning && text.trim() ? `
+              <button type="button" class="msg-act-btn" data-action="copy-text" data-text="${escapeHtml(text)}" title="复制回复">${ico('copy', 'ico-xs')}<span>复制</span></button>
+              <button type="button" class="msg-act-btn" data-action="quote-text" data-text="${escapeHtml(text.slice(0, 600))}" title="引用">${ico('quote', 'ico-xs')}</button>
+            ` : ''}
+            ${timeChipHtml}
           </div>
         ` : ''}
       </div>
@@ -464,13 +563,13 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
     const bodyText = (summary || detail || '').trim();
     if (!bodyText && !isRunning) return '';
     const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && isRunning);
-    const preview = bodyText.replace(/\s+/g, ' ').slice(0, 72);
+    const preview = stripInlineMarkdown(bodyText).slice(0, 72);
     return `
       <div class="codex-card codex-reasoning-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
         <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
           <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
           ${ico('brain', 'ico-sm')}
-          <span class="codex-card-title">${isRunning ? '正在深度思考...' : (preview || '推理摘要')}</span>
+          <span class="codex-card-title">${isRunning ? '正在深度思考...' : escapeHtml(preview || '推理摘要')}</span>
           <span class="pill-badge">${isRunning ? '思考中' : '推理'}</span>
         </button>
         <div class="codex-card-body">
@@ -487,7 +586,7 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
     const output = String(item.aggregatedOutput ?? item.commandOutput ?? item.raw?.aggregatedOutput ?? '');
     const exitCode = item.exitCode ?? item.raw?.exitCode;
     const durMs = item.durationMs ?? item.raw?.durationMs;
-    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || exitCode > 0));
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || Number(exitCode) > 0));
     const statusBadge = isRunning
       ? '<span class="codex-exit-pill running">运行中</span>'
       : (exitCode === 0 || exitCode === undefined
@@ -526,7 +625,7 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
     const titleLabel = changes.length === 1
       ? (changes[0].path || '文件修改')
       : (changes.length > 1 ? `修改 ${changes.length} 个文件` : '文件补丁变更');
-    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : !collapseAll;
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || stats.lineCount <= 40));
     return `
       <div class="codex-card codex-diff-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
         <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
@@ -548,13 +647,15 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
   if (type === 'plan') {
     const text = String(item.text || '');
     if (!text.trim()) return '';
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : !collapseAll;
     return `
-      <div class="codex-card codex-plan-card" data-item-id="${escapeHtml(itemId)}">
-        <div class="codex-card-head">
+      <div class="codex-card codex-plan-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
+        <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
+          <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
           ${ico('listChecks', 'ico-sm')}
           <span class="codex-card-title">执行方案 (Plan)</span>
           <span class="pill-badge">${isRunning ? '规划中' : '计划'}</span>
-        </div>
+        </button>
         <div class="codex-card-body md-body">${renderMarkdown(text)}</div>
       </div>
     `;
@@ -572,7 +673,7 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
     const detail = item.result ? JSON.stringify(item.result, null, 2)
       : (item.error ? JSON.stringify(item.error, null, 2)
       : (item.arguments ? JSON.stringify(item.arguments, null, 2) : ''));
-    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : false;
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && (isRunning || isProcessItemErrored(item)));
     const iconName = type === 'webSearch' ? 'globe' : (type === 'contextCompaction' ? 'minimize2' : 'plug');
     return `
       <div class="codex-card codex-tool-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
@@ -590,23 +691,203 @@ function renderSingleCodexItem(item, collapseAll, expandedMap) {
   return '';
 }
 
+function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
+  if (!groupItems.length) return '';
+  let cmdCount = 0;
+  let diffCount = 0;
+  let toolCount = 0;
+  let reasonCount = 0;
+  let runningCount = 0;
+  let errorCount = 0;
+
+  for (const entry of groupItems) {
+    const it = entry.item;
+    if (it.type === 'commandExecution') cmdCount += 1;
+    else if (it.type === 'fileChange') diffCount += 1;
+    else if (it.type === 'reasoning') reasonCount += 1;
+    else if (it.type === 'mcpToolCall' || it.type === 'webSearch') toolCount += 1;
+    if (isProcessItemRunning(it)) runningCount += 1;
+    if (isProcessItemErrored(it)) errorCount += 1;
+  }
+
+  const detailParts = [];
+  if (cmdCount > 0) detailParts.push(`${cmdCount} 条命令`);
+  if (diffCount > 0) detailParts.push(`${diffCount} 处 Diff`);
+  if (toolCount > 0) detailParts.push(`${toolCount} 次工具`);
+  if (reasonCount > 0 && detailParts.length === 0) detailParts.push(`${reasonCount} 段推理`);
+
+  const titlePrefix = runningCount > 0
+    ? `正在执行步骤 (${groupItems.length})`
+    : `已执行 ${groupItems.length} 个步骤`;
+  const summaryText = detailParts.length
+    ? `${titlePrefix} · 含 ${detailParts.join(' / ')}`
+    : titlePrefix;
+
+  const shouldAutoExpand = runningCount > 0 || errorCount > 0;
+  const isExpanded = expandedMap.has(groupId)
+    ? expandedMap.get(groupId)
+    : (!collapseAll && shouldAutoExpand);
+
+  const badgeHtml = runningCount > 0
+    ? '<span class="codex-exit-pill running">运行中</span>'
+    : (errorCount > 0
+        ? `<span class="codex-exit-pill fail">${errorCount} 项异常</span>`
+        : '<span class="codex-exit-pill ok">已完成</span>');
+
+  const leadIcon = runningCount > 0
+    ? '<span class="pulse-dot"></span>'
+    : (errorCount > 0 ? ico('alertTriangle', 'ico-sm') : ico('layers', 'ico-sm'));
+
+  return `
+    <div class="codex-step-group${isExpanded ? '' : ' is-collapsed'}${runningCount > 0 ? ' is-running' : ''}${errorCount > 0 ? ' has-error' : ''}" data-group-id="${escapeHtml(groupId)}">
+      <button type="button" class="codex-step-group-head" data-action="toggle-step-group" data-group-id="${escapeHtml(groupId)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+        <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
+        ${leadIcon}
+        <span class="codex-step-group-title">${escapeHtml(summaryText)}</span>
+        ${badgeHtml}
+      </button>
+      <div class="codex-step-group-body">
+        ${groupItems.map((entry) => entry.html).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderSubThreadsBarHtml(threadDetail, threadTitleLookup) {
+  const parentId = threadDetail?.parentThreadId || '';
+  const children = Array.isArray(threadDetail?.childThreads) ? threadDetail.childThreads : [];
+  if (!parentId && !children.length) return '';
+
+  const parentTitle = threadDetail?.parentThread?.title
+    || (threadTitleLookup ? threadTitleLookup(parentId) : '')
+    || parentId.slice(0, 8);
+  const parentHtml = parentId
+    ? `
+      <button type="button" class="subthread-chip is-parent" data-action="jump-thread" data-thread-id="${escapeHtml(parentId)}" title="返回父线程：${escapeHtml(parentTitle)}">
+        ${ico('arrowLeft', 'ico-xs')}
+        <span>父线程：${escapeHtml(parentTitle)}</span>
+      </button>
+    `
+    : '';
+
+  const childrenHtml = children.length
+    ? `
+      <div class="subthreads-group">
+        <span class="subthreads-label">${ico('gitBranch', 'ico-xs')}<span>派生子线程 (${children.length})</span></span>
+        <div class="subthreads-chips">
+          ${children.map((c) => {
+            const cid = c.id || c.threadId || '';
+            if (!cid) return '';
+            const cTitle = c.title || c.agentNickname || (threadTitleLookup ? threadTitleLookup(cid) : '') || `子线程 ${cid.slice(0, 8)}`;
+            const isRun = c.status === 'active' || c.status === 'running';
+            return `
+              <button type="button" class="subthread-chip${isRun ? ' is-running' : ''}" data-action="jump-thread" data-thread-id="${escapeHtml(cid)}" title="${escapeHtml(cTitle)}">
+                <span class="dot${isRun ? ' running' : ''}"></span>
+                <span class="subthread-chip-title">${escapeHtml(cTitle)}</span>
+                ${c.agentRole ? `<span class="pill-badge">${escapeHtml(c.agentRole)}</span>` : ''}
+                ${ico('chevronRight', 'ico-xs')}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  return `<div class="codex-subthreads-bar">${parentHtml}${childrenHtml}</div>`;
+}
+
+function resolveItemTimestamp(item, turn) {
+  const itemTs = item?.completedAt || item?.createdAt || item?.timestamp || item?.startedAt || item?.ts || null;
+  if (itemTs) return itemTs;
+  if (!turn) return null;
+  if (item?.type === 'userMessage') {
+    return turn.startedAt || turn.createdAt || turn.timestamp || turn.ts || turn.completedAt || null;
+  }
+  return turn.completedAt || turn.updatedAt || turn.startedAt || turn.createdAt || turn.timestamp || turn.ts || null;
+}
+
 export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts = {}) {
-  const { collapseAll = false, expandedMap = new Map() } = opts;
+  const {
+    collapseAll = false,
+    expandedMap = new Map(),
+    threadTitleLookup = null,
+    visibleTurnLimit = 24,
+    activeTurnId = '',
+  } = opts;
   const turns = Array.isArray(threadDetail?.turns) ? threadDetail.turns : [];
   const renderedIds = new Set();
   const blocks = [];
+  let lastDayKey = '';
 
-  for (const turn of turns) {
+  const subBarHtml = renderSubThreadsBarHtml(threadDetail, threadTitleLookup);
+  if (subBarHtml) blocks.push(subBarHtml);
+
+  const startIdx = visibleTurnLimit > 0 && turns.length > visibleTurnLimit
+    ? turns.length - visibleTurnLimit
+    : 0;
+  if (startIdx > 0) {
+    blocks.push(`
+      <div class="chat-load-earlier-wrap">
+        <button type="button" class="btn btn-ghost btn-sm chat-load-earlier-btn" data-action="expand-earlier-turns">
+          ${ico('history', 'ico-xs')}<span>展开更早 ${startIdx} 轮</span>
+        </button>
+      </div>
+    `);
+  }
+
+  const buildGroupedTurnParts = (rawList, turnObj, turnKey) => {
+    const out = [];
+    let pendingGroup = [];
+    let groupIdx = 0;
+
+    const flushGroup = () => {
+      if (!pendingGroup.length) return;
+      const gid = `grp_${turnKey}_${groupIdx++}`;
+      out.push(renderProcessStepGroup(pendingGroup, gid, collapseAll, expandedMap));
+      pendingGroup = [];
+    };
+
+    for (const item of rawList) {
+      const type = item?.type || 'unknown';
+      const isMsg = !isProcessItemType(type);
+      const rawTs = isMsg ? resolveItemTimestamp(item, turnObj) : null;
+      const tInfo = rawTs ? formatMsgTime(rawTs) : null;
+      const html = renderSingleCodexItem(item, collapseAll, expandedMap, tInfo);
+      if (!html) continue;
+
+      if (isMsg) {
+        flushGroup();
+        if (tInfo && tInfo.dayKey !== lastDayKey) {
+          lastDayKey = tInfo.dayKey;
+          out.push(`<div class="chat-date-divider"><span>${escapeHtml(tInfo.dayLabel)}</span></div>`);
+        }
+        out.push(html);
+      } else {
+        pendingGroup.push({ item, html });
+      }
+    }
+    flushGroup();
+    return out;
+  };
+
+  for (let tIdx = startIdx; tIdx < turns.length; tIdx++) {
+    const turn = turns[tIdx];
     const items = Array.isArray(turn.items) ? turn.items : [];
-    const turnHtmlParts = [];
+    const normalizedItems = [];
+    let hasRunningItem = false;
     for (const rawItem of items) {
       if (rawItem.id) renderedIds.add(rawItem.id);
       const liveOverride = rawItem.id && streamingItemsMap?.[rawItem.id]
         ? { ...rawItem, ...streamingItemsMap[rawItem.id], raw: rawItem }
         : rawItem;
-      const part = renderSingleCodexItem(liveOverride, collapseAll, expandedMap);
-      if (part) turnHtmlParts.push(part);
+      if (isProcessItemRunning(liveOverride)) hasRunningItem = true;
+      normalizedItems.push(liveOverride);
     }
+
+    const turnKey = String(turn.id || `t${tIdx}`);
+    const turnHtmlParts = buildGroupedTurnParts(normalizedItems, turn, turnKey);
+
     if (turn.error?.message) {
       turnHtmlParts.push(`
         <div class="md-alert md-alert-caution">
@@ -615,20 +896,34 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
         </div>
       `);
     }
+
+    const turnIsRunning = Boolean(
+      (activeTurnId && turn.id && turn.id === activeTurnId)
+      || turn.status === 'inProgress'
+      || turn.status === 'running'
+      || hasRunningItem,
+    );
     if (turnHtmlParts.length) {
-      blocks.push(`<div class="codex-turn-block" data-turn-id="${escapeHtml(turn.id || '')}">${turnHtmlParts.join('')}</div>`);
+      const turnActionsHtml = turn.id && !turnIsRunning
+        ? `
+          <div class="turn-block-actions">
+            <button type="button" class="turn-act-btn" data-action="turn-fork" data-turn-id="${escapeHtml(turn.id)}" title="从此轮状态分叉出独立新线程">${ico('gitBranch', 'ico-xs')}<span>从此轮分叉</span></button>
+            <button type="button" class="turn-act-btn is-danger" data-action="turn-revert" data-turn-id="${escapeHtml(turn.id)}" title="回滚线程状态至此轮之前">${ico('rotateCcw', 'ico-xs')}<span>回滚至此轮前</span></button>
+          </div>
+        `
+        : '';
+      blocks.push(`<div class="codex-turn-block${turnIsRunning ? ' is-streaming' : ''}" data-turn-id="${escapeHtml(turn.id || '')}">${turnHtmlParts.join('')}${turnActionsHtml}</div>`);
     }
   }
 
   // Append active streaming items that are not yet materialized in threadDetail.turns
   if (streamingItemsMap && typeof streamingItemsMap === 'object') {
-    const extraParts = [];
+    const extraItems = [];
     for (const [id, stItem] of Object.entries(streamingItemsMap)) {
       if (renderedIds.has(id)) continue;
-      const merged = { ...(stItem.raw || {}), ...stItem };
-      const part = renderSingleCodexItem(merged, collapseAll, expandedMap);
-      if (part) extraParts.push(part);
+      extraItems.push({ ...(stItem.raw || {}), ...stItem });
     }
+    const extraParts = buildGroupedTurnParts(extraItems, { startedAt: Date.now() }, 'stream');
     if (extraParts.length) {
       blocks.push(`<div class="codex-turn-block is-streaming">${extraParts.join('')}</div>`);
     }
@@ -637,8 +932,101 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
   return blocks.join('');
 }
 
-// --- Right Drawer: Inspector Tab (Connection + Rate Limits + Token Usage + Diff + Plan) ---
-export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, liveDiff, livePlan, liveTokenUsage }) {
+// --- Real-Time Read-Only Git Changes Section ---
+export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, gitError = '', expandedFiles = new Set(), fileDiffCache = new Map(), cwd = '' } = {}) {
+  const statusBadge = (st) => {
+    const code = String(st || 'M').trim().toUpperCase();
+    const cls = code === '?' ? 'Q' : (['M', 'A', 'D', 'R'].includes(code) ? code : 'M');
+    return `<span class="git-st-badge git-st-${cls}">${escapeHtml(code)}</span>`;
+  };
+
+  let bodyHtml = '';
+  if (!cwd) {
+    bodyHtml = '<div class="empty-hint">选择工作区或线程后可查看实时 Git 变更</div>';
+  } else if (gitLoading && !gitStatus) {
+    bodyHtml = '<div class="empty-hint">正在检测工作区 Git 状态...</div>';
+  } else if (gitError && !gitStatus) {
+    bodyHtml = `<div class="empty-hint" style="color:var(--danger);">${escapeHtml(gitError)}</div>`;
+  } else if (gitStatus && !gitStatus.isGitRepo) {
+    bodyHtml = '<div class="empty-hint">当前工作区不是 Git 仓库（只读检测）</div>';
+  } else if (gitStatus) {
+    const files = Array.isArray(gitStatus.files) ? gitStatus.files : [];
+    const aheadBehind = [];
+    if (gitStatus.ahead > 0) aheadBehind.push(`↑${gitStatus.ahead}`);
+    if (gitStatus.behind > 0) aheadBehind.push(`↓${gitStatus.behind}`);
+    const branchBar = `
+      <div class="git-meta-bar">
+        <span class="pill-badge desktop">${ico('gitBranch', 'ico-xs')}<span>${escapeHtml(gitStatus.branch || 'HEAD')}</span></span>
+        ${aheadBehind.length ? `<span class="pill-badge">${escapeHtml(aheadBehind.join(' '))}</span>` : ''}
+        <span class="pill-badge ${gitStatus.clean ? 'live' : 'confirm'}">${gitStatus.clean ? '工作区干净' : `${files.length} 个未提交变更`}</span>
+        ${!gitStatus.clean ? `<span class="codex-diff-stats" style="margin-left:auto;"><span class="diff-stat-add">+${Number(gitStatus.totalAdded || 0)}</span><span class="diff-stat-del">-${Number(gitStatus.totalRemoved || 0)}</span></span>` : ''}
+      </div>
+    `;
+
+    if (gitStatus.clean || !files.length) {
+      bodyHtml = `${branchBar}<div class="empty-hint" style="margin-top:8px;">当前无未提交的代码修改</div>`;
+    } else {
+      const actionsBar = `
+        <div class="git-actions-bar">
+          <button type="button" class="btn btn-primary btn-xs" data-action="git-review-ai">${ico('sparkles', 'ico-xs')}<span>让 AI 审查当前变更</span></button>
+          <button type="button" class="btn btn-ghost btn-xs" data-action="git-copy-diff">${ico('copy', 'ico-xs')}<span>复制 Diff</span></button>
+        </div>
+      `;
+      const fileRows = files.map((f) => {
+        const fp = String(f.path || '');
+        const isOpen = expandedFiles.has(fp);
+        const cached = fileDiffCache.get(fp);
+        const diffBody = isOpen
+          ? (cached === 'loading'
+              ? '<div class="empty-hint" style="padding:10px 12px;">正在读取文件 Diff...</div>'
+              : (cached && cached.diff
+                  ? `
+                    <div class="git-file-diff-toolbar">
+                      <span class="git-file-diff-note">${cached.truncated ? '已截断显示（前 120KB）' : '只读统一 Diff'}</span>
+                      <div style="display:flex;gap:4px;">
+                        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(cached.diff)}">${ico('copy', 'ico-xs')} 复制</button>
+                        <button type="button" class="btn btn-ghost btn-xs" data-action="git-diff-modal" data-file="${escapeHtml(fp)}">${ico('external', 'ico-xs')} 放大</button>
+                      </div>
+                    </div>
+                    <pre class="codex-diff-pre">${renderDiffLinesHtml(cached.diff)}</pre>
+                  `
+                  : '<div class="empty-hint" style="padding:10px 12px;">暂无可展示的文本差异（可能是二进制或空变更）</div>'))
+          : '';
+        return `
+          <div class="git-file-item${isOpen ? ' is-open' : ''}">
+            <button type="button" class="git-file-row" data-action="git-toggle-file" data-file="${escapeHtml(fp)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+              <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
+              ${statusBadge(f.status)}
+              <span class="git-file-path" title="${escapeHtml(fp)}">${escapeHtml(fp)}</span>
+              <span class="codex-diff-stats">
+                ${f.added > 0 ? `<span class="diff-stat-add">+${f.added}</span>` : ''}
+                ${f.removed > 0 ? `<span class="diff-stat-del">-${f.removed}</span>` : ''}
+              </span>
+            </button>
+            ${isOpen ? `<div class="git-file-diff-body">${diffBody}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+      bodyHtml = `${branchBar}${actionsBar}<div class="git-file-list">${fileRows}</div>`;
+    }
+  } else {
+    bodyHtml = '<div class="empty-hint">点击刷新查看工作区实时 Git 变更</div>';
+  }
+
+  return `
+    <div class="inspector-section git-changes-section">
+      <div class="inspector-section-head">
+        <span class="inspector-section-title">${ico('fileDiff', 'ico-sm')} 实时 Git 变更（只读）</span>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-git" title="刷新 Git 状态">${ico('refresh', 'ico-xs')} 刷新</button>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+// --- Right Drawer: Inspector Tab (Git Changes + Connection + Rate Limits + Token Usage + Diff + Plan) ---
+export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, liveDiff, livePlan, liveTokenUsage, gitState }) {
+  const gitHtml = renderGitChangesSectionHtml(gitState || {});
   const mode = codexStatus?.mode;
   const state = codexStatus?.state || 'disconnected';
   const modeTitle = state === 'connected'
@@ -692,7 +1080,7 @@ export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, 
   const diffHtml = `
     <div class="inspector-section">
       <div class="inspector-section-head">
-        <span class="inspector-section-title">${ico('fileDiff', 'ico-sm')} 实时代码变更 (Diff)</span>
+        <span class="inspector-section-title">${ico('fileDiff', 'ico-sm')} 本轮流式变更 (Turn Diff)</span>
         ${diffText ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-text="${escapeHtml(diffText)}">${ico('copy', 'ico-xs')} 复制 Diff</button>` : ''}
       </div>
       ${diffFiles.length
@@ -708,40 +1096,79 @@ export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, 
               </div>
             </div>
           `).join('')
-        : '<div class="empty-hint">当前线程尚未产生文件变更 Diff</div>'}
+        : '<div class="empty-hint">当前线程尚未产生流式 Turn Diff</div>'}
     </div>
   `;
 
-  return connHtml + rlHtml + planHtml + diffHtml;
+  return gitHtml + connHtml + rlHtml + planHtml + diffHtml;
 }
 
 // --- Right Drawer: Tools / Skills / MCP & Workbench Prompts Tab ---
-export function renderToolsTabHtml({ skills, mcpServers, workbench }) {
-  const skillList = Array.isArray(skills) ? skills : [];
-  const mcpList = Array.isArray(mcpServers) ? mcpServers : [];
-  const prompts = Array.isArray(workbench?.promptTemplates) ? workbench.promptTemplates : [];
+export function renderToolsTabHtml({ skills, mcpServers, workbench, toolsQuery = '', favSkills = new Set() }) {
+  const q = String(toolsQuery || '').trim().toLowerCase();
+  const rawSkills = Array.isArray(skills) ? skills : [];
+  const rawMcp = Array.isArray(mcpServers) ? mcpServers : [];
+  const rawPrompts = Array.isArray(workbench?.promptTemplates) ? workbench.promptTemplates : [];
+
+  const skillList = rawSkills
+    .filter((s) => {
+      if (!q) return true;
+      const hay = `${s.name || s.id || ''} ${s.description || s.summary || ''}`.toLowerCase();
+      return hay.includes(q);
+    })
+    .sort((a, b) => {
+      const aFav = favSkills.has(a.name || a.id || '') ? 1 : 0;
+      const bFav = favSkills.has(b.name || b.id || '') ? 1 : 0;
+      if (aFav !== bFav) return bFav - aFav;
+      return String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''));
+    });
+
+  const mcpList = rawMcp.filter((m) => {
+    if (!q) return true;
+    const hay = `${m.name || m.id || ''} ${m.authStatus || m.status || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const prompts = rawPrompts.filter((p) => {
+    if (!q) return true;
+    const hay = `${p.title || p.label || ''} ${p.text || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  const searchBarHtml = `
+    <div class="tools-search-bar">
+      <div class="search-box">
+        ${ico('search', 'ico-xs')}
+        <input id="toolsSearchInput" type="search" value="${escapeHtml(toolsQuery)}" placeholder="筛选 Skills、MCP 工具与共享模板..." autocomplete="off" />
+      </div>
+    </div>
+  `;
 
   const skillsHtml = `
     <div class="inspector-section">
       <div class="inspector-section-head">
         <span class="inspector-section-title">${ico('sparkles', 'ico-sm')} Codex 技能 (${skillList.length})</span>
-        <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-tools">${ico('refresh', 'ico-xs')}</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-tools" title="刷新工具列表">${ico('refresh', 'ico-xs')}</button>
       </div>
       ${skillList.length
-        ? skillList.slice(0, 40).map((s) => {
+        ? skillList.slice(0, 60).map((s) => {
             const name = s.name || s.id || 'skill';
             const desc = s.description || s.summary || '';
+            const isFav = favSkills.has(name);
             return `
-              <div class="tool-row-card">
+              <div class="tool-row-card${isFav ? ' is-fav' : ''}">
                 <div class="tool-row-main">
                   <div class="tool-row-name">$${escapeHtml(name)}</div>
                   ${desc ? `<div class="tool-row-desc">${escapeHtml(desc.slice(0, 140))}</div>` : ''}
                 </div>
-                <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(`$${name} `)}">插入</button>
+                <div class="tool-row-actions">
+                  <button type="button" class="icon-btn btw-mini-btn${isFav ? ' star-active' : ''}" data-action="toggle-fav-skill" data-skill-name="${escapeHtml(name)}" title="${isFav ? '取消收藏' : '星标置顶'}" aria-label="${isFav ? '取消收藏' : '星标置顶'}">${ico(isFav ? 'starFilled' : 'star', 'ico-xs')}</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(`$${name} `)}">插入</button>
+                </div>
               </div>
             `;
           }).join('')
-        : '<div class="empty-hint">未发现本地 Codex Skills</div>'}
+        : `<div class="empty-hint">${q ? '未找到匹配的 Skills' : '未发现本地 Codex Skills'}</div>`}
     </div>
   `;
 
@@ -764,7 +1191,7 @@ export function renderToolsTabHtml({ skills, mcpServers, workbench }) {
               </div>
             `;
           }).join('')
-        : '<div class="empty-hint">当前未连接 MCP 服务器</div>'}
+        : `<div class="empty-hint">${q ? '未找到匹配的 MCP 服务器' : '当前未连接 MCP 服务器'}</div>`}
     </div>
   `;
 
@@ -784,9 +1211,9 @@ export function renderToolsTabHtml({ skills, mcpServers, workbench }) {
               <button type="button" class="btn btn-ghost btn-xs" data-action="insert-prompt" data-text="${escapeHtml(p.text || '')}">填入</button>
             </div>
           `).join('')
-        : '<div class="empty-hint">暂无模板，点击上方新增即可跨端共享</div>'}
+        : `<div class="empty-hint">${q ? '未找到匹配的模板' : '暂无模板，点击上方新增即可跨端共享'}</div>`}
     </div>
   `;
 
-  return promptsHtml + skillsHtml + mcpHtml;
+  return searchBarHtml + promptsHtml + skillsHtml + mcpHtml;
 }

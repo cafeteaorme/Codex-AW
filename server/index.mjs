@@ -6,12 +6,15 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import {
+  CONFIG_DIR,
   SEARCH_DB_FILE,
   UPLOADS_DIR,
   initConfig,
   getConfig,
   saveConfig,
   getPublicConfig,
+  registerSharedSyncAdapter,
+  syncConfigFromShared,
   setPin,
   verifyLogin,
   validateSessionToken,
@@ -38,14 +41,30 @@ import {
   resolveUploadPath,
 } from './workspace.mjs';
 import { testBark } from './notify.mjs';
+import * as workbenchBridge from './workbench-bridge.mjs';
+import { SearchIndex, extractThreadSearchText } from './search-index.mjs';
+import { BtwManager } from './btw-manager.mjs';
 import {
+  readThreadMetaMap,
+  readThreadMeta,
+  readSpawnSummaryMap,
+  readSpawnEdges,
+  readRolloutTurnTimestamps,
+  createCodexSqliteWatcher,
+} from './codex-sqlite.mjs';
+import {
+  getGitStatus,
+  getGitDiff,
+  getCompactGitDiffSnippet,
+  listGitWorkspaceFiles,
+} from './git-inspector.mjs';
+
+const {
   getWorkbenchState,
   saveSharedWorkbenchConfig,
   addPromptTemplate,
   deletePromptTemplate,
-} from './workbench-bridge.mjs';
-import { SearchIndex, extractThreadSearchText } from './search-index.mjs';
-import { BtwManager } from './btw-manager.mjs';
+} = workbenchBridge;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -53,6 +72,14 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const COOKIE_NAME = 'codexlan_sid';
 
 const cfgInit = initConfig();
+if (typeof workbenchBridge.readSharedSyncFields === 'function') {
+  registerSharedSyncAdapter({
+    read: workbenchBridge.readSharedSyncFields,
+    writePinned: workbenchBridge.writeSharedPinnedWorkspaces,
+    writeBark: workbenchBridge.writeSharedBarkConfig,
+  });
+  syncConfigFromShared();
+}
 const PORT = Number(process.env.CODEX_LAN_PORT || cfgInit.port || 8788);
 const HOST = process.env.CODEX_LAN_HOST || cfgInit.host || '0.0.0.0';
 
@@ -154,6 +181,17 @@ function deriveThreadStatus(rawStatus, liveState, pendingCount) {
   return 'idle';
 }
 
+function deriveAttentionState(rawStatus, liveState, pending = []) {
+  const hasPermission = pending.some((a) => a && a.kind !== 'user_input');
+  if (hasPermission) return 'awaiting_permission';
+  const hasQuestion = pending.some((a) => a && a.kind === 'user_input');
+  if (hasQuestion) return 'awaiting_confirm';
+  if (liveState?.activeTurnId || liveState?.status === 'active') return 'running';
+  const rawType = typeof rawStatus === 'string' ? rawStatus : rawStatus?.type;
+  if (rawType === 'active') return 'running';
+  return 'idle';
+}
+
 function deriveThreadTitle(rawThread, ann) {
   if (ann?.titleManual && ann.title) return ann.title;
   const nativeName = String(rawThread?.name || '').trim();
@@ -170,55 +208,149 @@ function projectNameFromCwd(cwd) {
   return path.basename(trimmed) || trimmed;
 }
 
-function normalizeThreadSummary(rawThread, annMap = null) {
+function normalizeThreadSummary(rawThread, annMap = null, sqliteMetaMap = null, spawnSummary = null) {
   const id = String(rawThread?.id || '');
   const ann = annMap ? (annMap[id] || {}) : (getAnnotation(id) || {});
   const live = codexBridge.getThreadLiveState(id);
+  const sq = sqliteMetaMap ? sqliteMetaMap.get(id) : readThreadMeta(id);
   const pending = live.pendingApprovals || [];
   const queued = threadQueues.get(id) || [];
 
-  const createdAt = toIso(rawThread?.createdAt);
+  const createdAt = toIso(rawThread?.createdAt) || toIso(sq?.createdAtMs);
   const rawUpdatedMs = Math.max(
     toMs(rawThread?.recencyAt),
     toMs(rawThread?.updatedAt),
+    toMs(sq?.recencyAtMs),
+    toMs(sq?.updatedAtMs),
     toMs(live?.updatedAt),
     toMs(rawThread?.createdAt),
+    toMs(sq?.createdAtMs),
   );
   const lastActivityAt = rawUpdatedMs ? new Date(rawUpdatedMs).toISOString() : '';
-  const cwd = String(rawThread?.cwd || '');
+  const cwd = String(rawThread?.cwd || sq?.cwd || '');
   const title = deriveThreadTitle(rawThread, ann);
   const status = deriveThreadStatus(rawThread?.status, live, pending.length);
+  const attentionState = deriveAttentionState(rawThread?.status, live, pending);
+  const hasPendingApproval = pending.some((a) => a && a.kind !== 'user_input');
+  const hasPendingQuestion = pending.some((a) => a && a.kind === 'user_input');
+  const gitBranch = String(rawThread?.gitInfo?.branch || sq?.gitBranch || '').trim();
+  const gitInfo = rawThread?.gitInfo
+    ? { ...rawThread.gitInfo, ...(gitBranch ? { branch: gitBranch } : {}) }
+    : (gitBranch ? { branch: gitBranch } : null);
+  const tokenUsage = live.tokenUsage || sq?.tokenUsage || null;
+  const parentThreadId = rawThread?.parentThreadId || spawnSummary?.byChildParent?.get(id) || null;
+  const rawChildThreads = spawnSummary?.byParentChildren?.get(id) || [];
+  const childThreads = rawChildThreads.slice(0, 12);
+  const childThreadCount = spawnSummary?.byParentCount?.get(id) || rawChildThreads.length || 0;
 
   return {
     id,
     title,
-    name: rawThread?.name || '',
+    name: rawThread?.name || sq?.title || '',
     preview: String(rawThread?.preview || ''),
     cwd,
     projectName: projectNameFromCwd(cwd),
-    model: ann.model || rawThread?.model || '',
-    reasoningEffort: ann.effort || rawThread?.reasoningEffort || '',
-    effort: ann.effort || rawThread?.reasoningEffort || '',
+    model: ann.model || rawThread?.model || sq?.model || '',
+    reasoningEffort: ann.effort || rawThread?.reasoningEffort || sq?.reasoningEffort || '',
+    effort: ann.effort || rawThread?.reasoningEffort || sq?.reasoningEffort || '',
     sandbox: ann.sandbox || '',
     approvalPolicy: ann.approvalPolicy || '',
     status,
+    attentionState,
     rawStatus: rawThread?.status || null,
     activeTurnId: live.activeTurnId || null,
     pinned: Boolean(ann.pinned),
     starred: Boolean(ann.starred),
     archived: typeof ann.archived === 'boolean' ? ann.archived : Boolean(rawThread?.archived),
     createdAt,
-    updatedAt: toIso(rawThread?.updatedAt) || lastActivityAt,
+    updatedAt: toIso(rawThread?.updatedAt) || toIso(sq?.updatedAtMs) || lastActivityAt,
     lastActivityAt,
     lastActivityMs: rawUpdatedMs,
-    tokenUsage: live.tokenUsage || null,
-    hasPendingApproval: pending.length > 0,
+    tokenUsage,
+    hasPendingApproval,
+    hasPendingQuestion,
     pendingApprovalCount: pending.length,
     queuedCount: queued.length,
     forkedFromId: rawThread?.forkedFromId || null,
-    gitInfo: rawThread?.gitInfo || null,
+    parentThreadId,
+    childThreads,
+    childThreadCount,
+    agentNickname: rawThread?.agentNickname || sq?.agentNickname || '',
+    agentRole: rawThread?.agentRole || sq?.agentRole || '',
+    gitBranch,
+    gitInfo,
     source: rawThread?.source || rawThread?.threadSource || null,
   };
+}
+
+function normalizeTurnsWithTimestamps(rawTurns = [], rawThread = null, sqMeta = null) {
+  const turns = Array.isArray(rawTurns) ? rawTurns : [];
+  if (turns.length === 0) return [];
+
+  const needsRolloutFallback = turns.some((t) => {
+    if (!t || typeof t !== 'object') return false;
+    const hasOwn = Boolean(toMs(t.startedAt) || toMs(t.completedAt) || toMs(t.createdAt));
+    if (hasOwn) return false;
+    const tItems = Array.isArray(t.items) ? t.items : [];
+    return !tItems.some((it) => Boolean(toMs(it?.startedAtMs) || toMs(it?.completedAtMs) || toMs(it?.createdAt)));
+  });
+
+  const rolloutTsMap = needsRolloutFallback && sqMeta?.rolloutPath
+    ? readRolloutTurnTimestamps(sqMeta.rolloutPath)
+    : null;
+  const fallbackThreadCreatedIso = toIso(rawThread?.createdAt) || toIso(sqMeta?.createdAtMs) || '';
+
+  return turns.map((turn, idx) => {
+    if (!turn || typeof turn !== 'object') return turn;
+    const rawItems = Array.isArray(turn.items) ? turn.items : [];
+    let firstItemMs = 0;
+    let lastItemMs = 0;
+    for (const it of rawItems) {
+      const sMs = toMs(it?.startedAtMs ?? it?.startedAt ?? it?.createdAt);
+      const cMs = toMs(it?.completedAtMs ?? it?.completedAt);
+      if (sMs > 0 && (!firstItemMs || sMs < firstItemMs)) firstItemMs = sMs;
+      if (cMs > 0 && cMs > lastItemMs) lastItemMs = cMs;
+      if (sMs > 0 && sMs > lastItemMs) lastItemMs = sMs;
+    }
+
+    const rRec = turn.id && rolloutTsMap ? rolloutTsMap.get(turn.id) : null;
+    const startedMs = toMs(turn.startedAt) || toMs(turn.startedAtMs) || firstItemMs || toMs(rRec?.startedAt) || 0;
+    const completedMs = toMs(turn.completedAt) || toMs(turn.completedAtMs) || lastItemMs || toMs(rRec?.completedAt) || 0;
+    const createdMs = toMs(turn.createdAt) || startedMs || completedMs || (idx === 0 ? toMs(fallbackThreadCreatedIso) : 0);
+
+    const startedAt = startedMs ? new Date(startedMs).toISOString() : (createdMs ? new Date(createdMs).toISOString() : '');
+    const completedAt = completedMs ? new Date(completedMs).toISOString() : '';
+    const createdAt = createdMs ? new Date(createdMs).toISOString() : startedAt;
+
+    const items = rawItems.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const itStartMs = toMs(it.startedAtMs ?? it.startedAt ?? it.createdAt);
+      const itEndMs = toMs(it.completedAtMs ?? it.completedAt);
+      const itStartedAt = itStartMs ? new Date(itStartMs).toISOString() : startedAt;
+      const itCompletedAt = itEndMs ? new Date(itEndMs).toISOString() : completedAt;
+      const isAgent = it.type === 'agentMessage';
+      const preferredIso = isAgent
+        ? (itCompletedAt || itStartedAt || completedAt || createdAt)
+        : (itStartedAt || createdAt || completedAt);
+      return {
+        ...it,
+        startedAt: itStartedAt,
+        completedAt: itCompletedAt,
+        createdAt: itStartedAt || createdAt,
+        timestamp: preferredIso,
+      };
+    });
+
+    return {
+      ...turn,
+      items,
+      startedAt,
+      completedAt,
+      createdAt,
+      ...(startedMs ? { startedAtMs: startedMs } : {}),
+      ...(completedMs ? { completedAtMs: completedMs } : {}),
+    };
+  });
 }
 
 function flattenTurnsToItems(turns = [], liveState = null) {
@@ -236,6 +368,12 @@ function flattenTurnsToItems(turns = [], liveState = null) {
         ...item,
         turnId,
         turnStatus,
+        startedAt: item.startedAt || turn?.startedAt || '',
+        completedAt: item.completedAt || turn?.completedAt || '',
+        createdAt: item.createdAt || turn?.createdAt || turn?.startedAt || '',
+        timestamp: item.timestamp || (item.type === 'agentMessage'
+          ? (item.completedAt || turn?.completedAt || item.startedAt || turn?.startedAt || '')
+          : (item.startedAt || turn?.startedAt || turn?.createdAt || '')),
       });
     }
   }
@@ -245,6 +383,7 @@ function flattenTurnsToItems(turns = [], liveState = null) {
     for (const sItem of Object.values(liveState.streamingItems)) {
       if (!sItem || !sItem.id) continue;
       const idx = items.findIndex((x) => x.id === sItem.id);
+      const liveTs = liveState.updatedAt || new Date().toISOString();
       const mergedObj = {
         ...(sItem.raw || {}),
         id: sItem.id,
@@ -257,6 +396,8 @@ function flattenTurnsToItems(turns = [], liveState = null) {
         aggregatedOutput: sItem.commandOutput || sItem.raw?.aggregatedOutput || '',
         fileOutput: sItem.fileOutput || '',
         patch: sItem.patch || '',
+        createdAt: toIso(sItem.raw?.startedAtMs) || liveTs,
+        timestamp: toIso(sItem.raw?.completedAtMs ?? sItem.raw?.startedAtMs) || liveTs,
       };
       if (idx >= 0) {
         items[idx] = { ...items[idx], ...mergedObj };
@@ -270,24 +411,33 @@ function flattenTurnsToItems(turns = [], liveState = null) {
 }
 
 function normalizeFullThread(rawThread) {
+  const id = String(rawThread?.id || '');
+  const sqMeta = readThreadMeta(id);
   const summary = normalizeThreadSummary(rawThread);
   const live = codexBridge.getThreadLiveState(summary.id);
-  const turns = Array.isArray(rawThread?.turns) ? rawThread.turns : [];
+  const edges = readSpawnEdges(summary.id);
+  const turns = normalizeTurnsWithTimestamps(rawThread?.turns || [], rawThread, sqMeta);
   const items = flattenTurnsToItems(turns, live);
   const queuedTurns = (threadQueues.get(summary.id) || []).map((q) => ({
     queueId: q.queueId,
     text: q.text,
     createdAt: q.createdAt,
   }));
+  const parentThreadId = edges.parentThreadId || summary.parentThreadId || null;
+  const childThreads = Array.isArray(edges.childThreads) ? edges.childThreads : [];
 
   return {
     ...summary,
+    parentThreadId,
+    parentThread: parentThreadId ? { id: parentThreadId, title: edges.parentTitle || '' } : null,
+    childThreads,
+    childThreadCount: childThreads.length,
     turns,
     items,
     diff: live.latestDiff?.diff || '',
     latestDiff: live.latestDiff || null,
     plan: live.plan || null,
-    tokenUsage: live.tokenUsage || null,
+    tokenUsage: live.tokenUsage || summary.tokenUsage || null,
     pendingApprovals: live.pendingApprovals || [],
     queuedTurns,
     streamingItems: live.streamingItems || {},
@@ -313,7 +463,9 @@ function groupThreadsByCwd(threads = []) {
     }
     grp.threads.push(t);
     if (t.pinned) grp.hasPinned = true;
-    if (t.status === 'running' || t.status === 'awaiting_approval') grp.hasRunning = true;
+    if ((t.attentionState && t.attentionState !== 'idle') || t.status === 'running' || t.status === 'awaiting_approval') {
+      grp.hasRunning = true;
+    }
     if ((t.lastActivityMs || 0) > grp.latestActivityMs) {
       grp.latestActivityMs = t.lastActivityMs || 0;
       grp.lastActivityAt = t.lastActivityAt || '';
@@ -357,6 +509,23 @@ function buildCodexTurnInput(body = {}) {
         : '';
       textParts.push(`[附件: ${att.name || path.basename(att.savedPath)} | 路径: ${att.savedPath}]${preview}`);
     }
+  }
+
+  const mentions = Array.isArray(body.mentions) ? body.mentions : [];
+  const seenMentionPaths = new Set();
+  for (const m of mentions) {
+    if (!m || typeof m !== 'object' || !m.path) continue;
+    const mentionPath = String(m.path).trim();
+    if (!mentionPath || seenMentionPaths.has(mentionPath)) continue;
+    seenMentionPaths.add(mentionPath);
+    const mentionName = String(m.name || path.basename(mentionPath) || mentionPath).trim();
+    input.push({ type: 'mention', name: mentionName, path: mentionPath });
+  }
+
+  const skills = Array.isArray(body.skills) ? body.skills : [];
+  for (const sk of skills) {
+    if (!sk || typeof sk !== 'object' || !sk.name || !sk.path) continue;
+    input.push({ type: 'skill', name: String(sk.name).trim(), path: String(sk.path).trim() });
   }
 
   const finalText = textParts.join('\n\n').trim();
@@ -579,6 +748,340 @@ btwManager.on('event', (ev) => {
   broadcastSse(ev);
 });
 
+// --- Background FTS5 Backfill & Read-Only Codex SQLite Watcher ---
+
+const FTS_BACKFILL_INITIAL_DELAY_MS = 5000;
+const FTS_BACKFILL_STEP_MS = 400;
+const FTS_BACKFILL_MAX_PER_CYCLE = 25;
+const FTS_BACKFILL_CYCLE_INTERVAL_MS = 60_000;
+
+const ftsPriorityQueue = [];
+let ftsBackfillTimer = null;
+let ftsBackfillRunning = false;
+
+function enqueueFtsBackfillId(threadId) {
+  const tid = String(threadId || '').trim();
+  if (!tid || isBtwThreadId(tid)) return;
+  if (!ftsPriorityQueue.includes(tid)) {
+    ftsPriorityQueue.push(tid);
+    if (ftsPriorityQueue.length > 50) ftsPriorityQueue.shift();
+  }
+}
+
+function scheduleFtsBackfill(delayMs) {
+  if (shuttingDown || ftsBackfillTimer) return;
+  ftsBackfillTimer = setTimeout(() => {
+    ftsBackfillTimer = null;
+    runFtsBackfillCycle().catch(() => {});
+  }, delayMs);
+  if (typeof ftsBackfillTimer.unref === 'function') {
+    ftsBackfillTimer.unref();
+  }
+}
+
+async function runFtsBackfillCycle() {
+  if (shuttingDown || ftsBackfillRunning) return;
+  if (codexBridge.getStatus().state !== 'connected') {
+    scheduleFtsBackfill(15_000);
+    return;
+  }
+  ftsBackfillRunning = true;
+  let processed = 0;
+  let moreRemaining = false;
+
+  try {
+    const btwIds = loadBtwThreadIds();
+    const candidates = [];
+    const seen = new Set();
+
+    while (ftsPriorityQueue.length > 0 && candidates.length < FTS_BACKFILL_MAX_PER_CYCLE) {
+      const tid = ftsPriorityQueue.shift();
+      if (tid && !btwIds.has(tid) && !seen.has(tid)) {
+        seen.add(tid);
+        candidates.push({ threadId: tid, updatedAt: Date.now() });
+      }
+    }
+
+    // Pull candidate order from read-only SQLite (newest first) + partial rows in search.db
+    const sqMap = readThreadMetaMap();
+    if (sqMap.size > 0) {
+      const sortedSq = [...sqMap.values()]
+        .filter((m) => m && m.id && !btwIds.has(m.id))
+        .sort((a, b) => (b.recencyAtMs || b.updatedAtMs || 0) - (a.recencyAtMs || a.updatedAtMs || 0))
+        .slice(0, 160);
+      for (const m of sortedSq) {
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        candidates.push({ threadId: m.id, updatedAt: m.recencyAtMs || m.updatedAtMs || 0 });
+      }
+    }
+
+    for (const partialId of searchIndex.getPartialThreadIds(80)) {
+      if (!partialId || btwIds.has(partialId) || seen.has(partialId)) continue;
+      seen.add(partialId);
+      candidates.push({ threadId: partialId, updatedAt: 0 });
+    }
+
+    const toIndex = searchIndex.getNeedsBackfillIds(candidates, FTS_BACKFILL_MAX_PER_CYCLE + 1);
+    if (toIndex.length > FTS_BACKFILL_MAX_PER_CYCLE) {
+      moreRemaining = true;
+      toIndex.length = FTS_BACKFILL_MAX_PER_CYCLE;
+    }
+
+    for (const tid of toIndex) {
+      if (shuttingDown) break;
+      const live = codexBridge.getThreadLiveState(tid);
+      if (live?.activeTurnId) continue;
+      await indexThreadByIdAsync(tid);
+      processed += 1;
+      if (processed < toIndex.length && !shuttingDown) {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, FTS_BACKFILL_STEP_MS);
+          if (typeof t.unref === 'function') t.unref();
+        });
+      }
+    }
+  } catch {
+    // Non-fatal background backfill error
+  } finally {
+    ftsBackfillRunning = false;
+    if (!shuttingDown && (moreRemaining || ftsPriorityQueue.length > 0)) {
+      scheduleFtsBackfill(FTS_BACKFILL_CYCLE_INTERVAL_MS);
+    }
+  }
+}
+
+const sqliteWatcher = createCodexSqliteWatcher((changedThreadIds) => {
+  const btwIds = loadBtwThreadIds();
+  const filtered = (Array.isArray(changedThreadIds) ? changedThreadIds : [])
+    .filter((id) => id && !btwIds.has(id));
+  if (sseClients.size > 0) {
+    broadcastSse({
+      type: 'thread_updated',
+      method: 'sqlite/changed',
+      source: 'sqlite',
+      threadId: filtered[0] || null,
+      changedThreadIds: filtered,
+      ts: Date.now(),
+    });
+  }
+  for (const tid of filtered.slice(0, 6)) {
+    enqueueFtsBackfillId(tid);
+  }
+  if (filtered.length > 0 && !ftsBackfillRunning) {
+    scheduleFtsBackfill(2000);
+  }
+}, { intervalMs: 3000 });
+
+// --- Dual-Engine Peer Status (10s Cache) & Handoff Box ---
+
+const PEER_STATUS_CACHE_TTL_MS = 10_000;
+const PEER_DEFAULT_URL = 'http://127.0.0.1:8787';
+const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,96}$/;
+const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
+const LOCAL_HANDOFFS_DIR = path.join(CONFIG_DIR, 'handoffs');
+
+let peerStatusCache = { key: '', fetchedAt: 0, payload: null };
+
+function parsePortFromUrl(urlStr, fallbackPort = 8787) {
+  try {
+    const u = new URL(urlStr);
+    if (u.port) return Number(u.port) || fallbackPort;
+    return u.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return fallbackPort;
+  }
+}
+
+async function fetchPeerWorkbenchStatus({ fresh = false } = {}) {
+  const cfg = getConfig();
+  const rawSetting = String(cfg.peerWorkbenchUrl || '').trim();
+  if (rawSetting === 'disabled') {
+    return {
+      ok: true,
+      configured: false,
+      online: false,
+      peer: {
+        id: 'antigravity',
+        name: 'Antigravity',
+        path: '/antigravity/',
+        localPort: 8787,
+        version: '',
+        activeCount: 0,
+        pendingCount: 0,
+      },
+    };
+  }
+
+  const configured = Boolean(rawSetting);
+  const probeBase = (rawSetting || PEER_DEFAULT_URL).replace(/\/+$/, '');
+  const cacheKey = `${configured ? '1' : '0'}:${probeBase}`;
+  const now = Date.now();
+  if (!fresh && peerStatusCache.payload && peerStatusCache.key === cacheKey && now - peerStatusCache.fetchedAt < PEER_STATUS_CACHE_TTL_MS) {
+    return peerStatusCache.payload;
+  }
+
+  const localPort = parsePortFromUrl(probeBase, 8787);
+  let online = false;
+  let version = '';
+  let activeCount = 0;
+  let pendingCount = 0;
+
+  try {
+    const res = await fetch(`${probeBase}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.ok === true) {
+        online = true;
+        version = String(data.version || '');
+        activeCount = Number(
+          data.activeCount
+          ?? data.activeSessionsCount
+          ?? data.runningSessionsCount
+          ?? data.activeTurnsCount
+          ?? 0,
+        ) || 0;
+        pendingCount = Number(
+          data.pendingCount
+          ?? data.pendingPermissionsCount
+          ?? data.pendingApprovalsCount
+          ?? 0,
+        ) || 0;
+      }
+    }
+  } catch {
+    online = false;
+  }
+
+  const payload = {
+    ok: true,
+    configured,
+    online,
+    peer: {
+      id: 'antigravity',
+      name: 'Antigravity',
+      path: '/antigravity/',
+      localPort,
+      version,
+      activeCount,
+      pendingCount,
+    },
+  };
+  peerStatusCache = { key: cacheKey, fetchedAt: now, payload };
+  return payload;
+}
+
+function saveHandoffRecord(record) {
+  if (typeof workbenchBridge.writeHandoffRecord === 'function') {
+    return workbenchBridge.writeHandoffRecord(record);
+  }
+  const id = String(record?.id || '').trim();
+  if (!HANDOFF_ID_RE.test(id)) throw new Error('无效的交接 ID');
+  fs.mkdirSync(LOCAL_HANDOFFS_DIR, { recursive: true, mode: 0o700 });
+  try {
+    const now = Date.now();
+    for (const ent of fs.readdirSync(LOCAL_HANDOFFS_DIR, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+      const fp = path.join(LOCAL_HANDOFFS_DIR, ent.name);
+      try {
+        if (now - fs.statSync(fp).mtimeMs > HANDOFF_TTL_MS) fs.unlinkSync(fp);
+      } catch {}
+    }
+  } catch {}
+  const fp = path.join(LOCAL_HANDOFFS_DIR, `${id}.json`);
+  const tmp = `${fp}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, fp);
+  return record;
+}
+
+function loadHandoffRecord(id) {
+  if (typeof workbenchBridge.readHandoffRecord === 'function') {
+    return workbenchBridge.readHandoffRecord(id);
+  }
+  const cleanId = String(id || '').trim();
+  if (!HANDOFF_ID_RE.test(cleanId)) return null;
+  const fp = path.join(LOCAL_HANDOFFS_DIR, `${cleanId}.json`);
+  try {
+    if (!fs.existsSync(fp)) return null;
+    if (Date.now() - fs.statSync(fp).mtimeMs > HANDOFF_TTL_MS) {
+      try { fs.unlinkSync(fp); } catch {}
+      return null;
+    }
+    return JSON.parse(fs.readFileSync(fp, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function extractThreadHandoffContext(threadId) {
+  const tid = String(threadId || '').trim();
+  if (!tid) return { cwd: '', title: '', summary: '', diffSnippet: '' };
+  let rawThread = null;
+  try {
+    const readRes = await codexBridge.readThread(tid, { includeTurns: true });
+    rawThread = readRes?.thread || null;
+  } catch {}
+
+  const ann = getAnnotation(tid) || {};
+  const live = codexBridge.getThreadLiveState(tid);
+  const sq = readThreadMeta(tid);
+  const cwd = String(rawThread?.cwd || sq?.cwd || '');
+  const title = rawThread ? deriveThreadTitle(rawThread, ann) : (ann.title || sq?.title || 'Codex 会话交接');
+
+  const summaryParts = [];
+  const diffChunks = [];
+  const turns = Array.isArray(rawThread?.turns) ? rawThread.turns : [];
+  const recentTurns = turns.slice(-6);
+
+  for (const turn of recentTurns) {
+    const items = Array.isArray(turn?.items) ? turn.items : [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.type === 'userMessage') {
+        const text = Array.isArray(item.content)
+          ? item.content.map((c) => (c?.type === 'text' ? c.text : '')).filter(Boolean).join('\n')
+          : String(item.text || '');
+        if (text.trim()) summaryParts.push(`用户需求：${text.trim().slice(0, 600)}`);
+      } else if (item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim()) {
+        summaryParts.push(`Codex 进展/结论：${item.text.trim().slice(0, 1000)}`);
+      } else if (item.type === 'plan' && typeof item.text === 'string' && item.text.trim()) {
+        summaryParts.push(`执行计划：${item.text.trim().slice(0, 500)}`);
+      } else if (item.type === 'fileChange' && Array.isArray(item.changes)) {
+        const paths = item.changes.map((c) => c?.path).filter(Boolean);
+        if (paths.length) summaryParts.push(`已修改文件：${paths.join(', ')}`);
+        for (const c of item.changes) {
+          if (c?.diff) {
+            diffChunks.push(c.diff.includes('+++') ? c.diff : `--- a/${c.path || 'file'}\n+++ b/${c.path || 'file'}\n${c.diff}`);
+          }
+        }
+      }
+    }
+  }
+
+  let summary = summaryParts.join('\n\n').trim();
+  if (!summary && rawThread) {
+    summary = extractThreadSearchText(rawThread).slice(0, 3600);
+  }
+  if (summary.length > 4800) {
+    summary = summary.slice(-4800);
+  }
+
+  let diffSnippet = String(live?.latestDiff?.diff || '').trim();
+  if (!diffSnippet && diffChunks.length > 0) {
+    diffSnippet = diffChunks.join('\n').trim();
+  }
+  if (diffSnippet.length > 6000) {
+    diffSnippet = `${diffSnippet.slice(0, 6000)}\n... (diff 已截断)`;
+  }
+
+  return { cwd, title, summary, diffSnippet };
+}
+
 // --- HTTP Utilities, Auth, Security Headers, Multipart & Static Serving ---
 
 function applySecurityHeaders(res) {
@@ -745,15 +1248,17 @@ function parseSemverTuple(verStr = '') {
 }
 
 function classifyChangelogTag(headings = []) {
-  const joined = headings.join(' ').toLowerCase();
+  const arr = Array.isArray(headings) ? headings : [String(headings || '')];
+  const joined = arr.join(' ').toLowerCase();
   const hasAdd = /added|feat|new|新增/.test(joined);
-  const hasUpd = /upgraded|changed|更新/.test(joined);
+  const hasUpd = /upgraded|changed|更新|升级/.test(joined);
   const hasFix = /fixed|bug|修复/.test(joined);
-  const hasOpt = /polished|opt|perf|优化/.test(joined);
+  const hasOpt = /polished|opt|perf|优化|体验/.test(joined);
   if (hasAdd && !hasUpd && !hasFix) return '新增';
   if (hasFix && !hasAdd && !hasUpd) return '修复';
   if (hasOpt && !hasAdd && !hasUpd) return '优化';
   if (hasAdd) return '新增';
+  if (hasFix) return '修复';
   if (hasUpd) return '更新';
   return '优化';
 }
@@ -771,15 +1276,19 @@ function parseChangelogFile() {
     const lines = raw.split('\n');
     const entries = [];
     let cur = null;
+    let curSection = null;
 
     const flushCur = () => {
       if (!cur) return;
       cur.tag = classifyChangelogTag(cur._headings);
       const firstLead = cur.changes[0]?.lead || cur.changes[0]?.text || '';
       cur.title = firstLead.replace(/（[^）]*）/g, '').slice(0, 48) || `版本 ${cur.version} 更新`;
+      cur.markdown = cur._rawLines.join('\n').trim();
       delete cur._headings;
+      delete cur._rawLines;
       entries.push(cur);
       cur = null;
+      curSection = null;
     };
 
     for (const line of lines) {
@@ -789,17 +1298,31 @@ function parseChangelogFile() {
         cur = {
           version: `v${h2[1]}`,
           date: h2[2] || '',
+          isLatest: false,
           tag: '更新',
           title: '',
+          sections: [],
           changes: [],
+          markdown: '',
           _headings: [],
+          _rawLines: [line],
         };
+        curSection = null;
         continue;
       }
       if (!cur) continue;
+      cur._rawLines.push(line);
+
       const h3 = line.match(/^###\s+(.+)$/);
       if (h3) {
-        cur._headings.push(h3[1].trim());
+        const heading = h3[1].trim();
+        cur._headings.push(heading);
+        curSection = {
+          heading,
+          tag: classifyChangelogTag(heading),
+          items: [],
+        };
+        cur.sections.push(curSection);
         continue;
       }
       const bullet = line.match(/^(\s*)[-*]\s+(.+)$/);
@@ -807,15 +1330,16 @@ function parseChangelogFile() {
         const indent = bullet[1].length;
         const body = bullet[2].trim();
         const leadMatch = body.match(/^\*\*(.+?)\*\*(?:[：:]\s*(.*))?$/);
-        if (leadMatch) {
-          cur.changes.push({
-            lead: leadMatch[1].trim(),
-            text: (leadMatch[2] || '').trim(),
-            sub: indent >= 2,
-          });
-        } else {
-          cur.changes.push({ lead: '', text: body.replace(/\*\*(.+?)\*\*/g, '$1'), sub: indent >= 2 });
+        const item = leadMatch
+          ? { lead: leadMatch[1].trim(), text: (leadMatch[2] || '').trim() }
+          : { lead: '', text: body.replace(/\*\*(.+?)\*\*/g, '$1') };
+
+        if (!curSection) {
+          curSection = { heading: '更新内容', tag: '更新', items: [] };
+          cur.sections.push(curSection);
         }
+        curSection.items.push(item);
+        cur.changes.push({ ...item, sub: indent >= 2 });
       }
     }
     flushCur();
@@ -830,6 +1354,10 @@ function parseChangelogFile() {
         if (va[i] !== vb[i]) return vb[i] - va[i];
       }
       return 0;
+    });
+
+    entries.forEach((entry, idx) => {
+      entry.isLatest = idx === 0;
     });
 
     const payload = {
@@ -921,52 +1449,143 @@ function exportThreadToMarkdown(thread) {
 
 // --- Local Fuzzy File Search Fallback ---
 
-function localFuzzyFileSearch(rootDir, query, limit = 30) {
-  const resolved = path.resolve(rootDir || getConfig().defaultCwd);
-  if (!fs.existsSync(resolved)) return [];
-  const q = String(query || '').trim().toLowerCase();
-  const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '__pycache__', '.venv', 'target']);
-  const results = [];
-  const queue = [resolved];
-  let visited = 0;
-  const maxVisit = 2500;
+function scoreFuzzyFile(relPath, name, q) {
+  const lowerRel = relPath.toLowerCase();
+  const lowerName = name.toLowerCase();
+  if (!q) {
+    const depth = relPath.split('/').length;
+    return 1000 - depth * 40 - relPath.length;
+  }
+  if (lowerName === q) return 1000 - relPath.length;
+  if (lowerName.startsWith(q)) return 850 - relPath.length;
+  const nameIdx = lowerName.indexOf(q);
+  if (nameIdx >= 0) return 700 - nameIdx * 4 - relPath.length;
+  const relIdx = lowerRel.indexOf(q);
+  if (relIdx >= 0) return 500 - relIdx * 2 - relPath.length;
 
-  while (queue.length > 0 && visited < maxVisit) {
-    const dir = queue.shift();
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      continue;
+  // Ordered subsequence match
+  let qi = 0;
+  let consecutive = 0;
+  let bonus = 0;
+  for (let i = 0; i < lowerRel.length && qi < q.length; i += 1) {
+    if (lowerRel[i] === q[qi]) {
+      qi += 1;
+      consecutive += 1;
+      bonus += consecutive * 6;
+    } else {
+      consecutive = 0;
     }
-    for (const ent of entries) {
-      visited += 1;
-      if (visited >= maxVisit) break;
-      if (ent.isDirectory()) {
-        if (!skipDirs.has(ent.name)) {
-          queue.push(path.join(dir, ent.name));
-        }
+  }
+  if (qi === q.length) {
+    return 250 + bonus - relPath.length;
+  }
+  return -1;
+}
+
+const FUZZY_IGNORED_RE = /(^|\/)(\.git|node_modules)(\/|$)/;
+
+function isIgnoredFuzzyPath(relPath, name = '') {
+  const norm = String(relPath || '').replace(/\\/g, '/');
+  const base = String(name || path.basename(norm));
+  if (base === '.DS_Store') return true;
+  return FUZZY_IGNORED_RE.test(norm);
+}
+
+function normalizeFuzzyFileEntry(item, resolvedCwd) {
+  if (!item || typeof item !== 'object') return null;
+  const root = item.root ? path.resolve(String(item.root)) : resolvedCwd;
+  const rawPath = String(item.fullPath || item.path || '').trim();
+  if (!rawPath) return null;
+  const fullPath = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(root, rawPath);
+  const relPath = String(item.relPath || path.relative(resolvedCwd, fullPath))
+    .split(path.sep)
+    .join('/');
+  const name = String(item.name || item.file_name || path.basename(fullPath) || relPath).trim();
+  if (isIgnoredFuzzyPath(relPath, name)) return null;
+  return {
+    path: fullPath,
+    relPath,
+    name,
+    type: 'file',
+    file_name: name,
+    root: resolvedCwd,
+  };
+}
+
+async function localFuzzyFileSearch(rootDir, query, limit = 30) {
+  const resolved = path.resolve(rootDir || getConfig().defaultCwd);
+  try {
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+
+  const q = String(query || '').trim().toLowerCase();
+  const candidates = [];
+
+  const gitFiles = await listGitWorkspaceFiles(resolved);
+  if (Array.isArray(gitFiles) && gitFiles.length > 0) {
+    for (const relRaw of gitFiles) {
+      const rel = relRaw.split(path.sep).join('/');
+      const name = path.basename(rel);
+      if (isIgnoredFuzzyPath(rel, name)) continue;
+      const score = scoreFuzzyFile(rel, name, q);
+      if (score < 0) continue;
+      candidates.push({
+        path: path.resolve(resolved, relRaw),
+        relPath: rel,
+        name,
+        type: 'file',
+        file_name: name,
+        root: resolved,
+        score,
+      });
+    }
+  } else {
+    const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '__pycache__', '.venv', 'target']);
+    const queue = [{ dir: resolved, depth: 0 }];
+    let visited = 0;
+    const maxVisit = 2500;
+    const maxDepth = 5;
+
+    while (queue.length > 0 && visited < maxVisit) {
+      const { dir, depth } = queue.shift();
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
         continue;
       }
-      if (!ent.isFile()) continue;
-      const full = path.join(dir, ent.name);
-      const rel = path.relative(resolved, full);
-      const lowerRel = rel.toLowerCase();
-      if (!q || lowerRel.includes(q)) {
-        const nameMatch = ent.name.toLowerCase().includes(q) ? 2 : 1;
-        results.push({
-          root: resolved,
-          path: rel,
-          fullPath: full,
+      for (const ent of entries) {
+        visited += 1;
+        if (visited >= maxVisit) break;
+        if (ent.name === '.DS_Store') continue;
+        if (ent.isDirectory()) {
+          if (depth < maxDepth && !skipDirs.has(ent.name)) {
+            queue.push({ dir: path.join(dir, ent.name), depth: depth + 1 });
+          }
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        const full = path.join(dir, ent.name);
+        const rel = path.relative(resolved, full).split(path.sep).join('/');
+        const score = scoreFuzzyFile(rel, ent.name, q);
+        if (score < 0) continue;
+        candidates.push({
+          path: full,
+          relPath: rel,
+          name: ent.name,
+          type: 'file',
           file_name: ent.name,
-          score: nameMatch * 100 - rel.length,
+          root: resolved,
+          score,
         });
       }
     }
   }
 
-  results.sort((a, b) => b.score - a.score);
-  return results.slice(0, limit);
+  candidates.sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath));
+  return candidates.slice(0, limit).map(({ score: _score, ...entry }) => entry);
 }
 
 // --- Approval Response Normalizer ---
@@ -1149,6 +1768,7 @@ async function handleApi(req, res, urlObj) {
   // --- Config & Notifications ---
 
   if (p === '/api/config' && method === 'GET') {
+    syncConfigFromShared();
     return sendJson(res, 200, {
       ok: true,
       config: getPublicConfig(),
@@ -1172,18 +1792,36 @@ async function handleApi(req, res, urlObj) {
     }
     if (typeof body.useSharedDaemon === 'boolean') patch.useSharedDaemon = body.useSharedDaemon;
     if (typeof body.autoStartDaemon === 'boolean') patch.autoStartDaemon = body.autoStartDaemon;
+    if (typeof body.peerWorkbenchUrl === 'string') patch.peerWorkbenchUrl = body.peerWorkbenchUrl.trim();
+    if (typeof body.publicBaseUrl === 'string') patch.publicBaseUrl = body.publicBaseUrl.trim();
     if (Array.isArray(body.pinnedWorkspaces)) patch.pinnedWorkspaces = body.pinnedWorkspaces.slice(0, 30);
     if (Array.isArray(body.customPrompts)) patch.customPrompts = body.customPrompts.slice(0, 40);
     if (Array.isArray(body.quickPhrases)) patch.quickPhrases = body.quickPhrases.slice(0, 16);
     if (body.bark && typeof body.bark === 'object') {
+      const curBark = getConfig().bark || {};
+      const curEv = curBark.events && typeof curBark.events === 'object' ? curBark.events : {};
+      const inEv = body.bark.events && typeof body.bark.events === 'object' ? body.bark.events : {};
+      const resolveEv = (evKey, legacyKey) => {
+        if (typeof inEv[evKey] === 'boolean') return inEv[evKey];
+        if (typeof body.bark[legacyKey] === 'boolean') return body.bark[legacyKey];
+        if (typeof curEv[evKey] === 'boolean') return curEv[evKey];
+        return curBark[legacyKey] !== false;
+      };
+      const events = {
+        complete: resolveEv('complete', 'notifyOnComplete'),
+        approval: resolveEv('approval', 'notifyOnApproval'),
+        user_input: resolveEv('user_input', 'notifyOnUserInput'),
+        error: resolveEv('error', 'notifyOnError'),
+      };
       patch.bark = {
-        enabled: Boolean(body.bark.enabled),
-        url: String(body.bark.url || '').trim(),
-        notifyOnComplete: body.bark.notifyOnComplete !== false,
-        notifyOnApproval: body.bark.notifyOnApproval !== false,
-        notifyOnUserInput: body.bark.notifyOnUserInput !== false,
-        notifyOnError: body.bark.notifyOnError !== false,
-        sound: String(body.bark.sound || 'bell').trim(),
+        enabled: typeof body.bark.enabled === 'boolean' ? body.bark.enabled : Boolean(curBark.enabled),
+        url: typeof body.bark.url === 'string' ? body.bark.url.trim() : String(curBark.url || '').trim(),
+        events,
+        notifyOnComplete: events.complete,
+        notifyOnApproval: events.approval,
+        notifyOnUserInput: events.user_input,
+        notifyOnError: events.error,
+        sound: typeof body.bark.sound === 'string' ? (body.bark.sound.trim() || 'bell') : String(curBark.sound || 'bell'),
       };
     }
     if (body.uiPrefs && typeof body.uiPrefs === 'object') {
@@ -1197,6 +1835,7 @@ async function handleApi(req, res, urlObj) {
 
     const prevUseDaemon = getConfig().useSharedDaemon;
     saveConfig(patch);
+    if ('peerWorkbenchUrl' in patch) peerStatusCache.fetchedAt = 0;
     const pub = getPublicConfig();
 
     if (typeof patch.useSharedDaemon === 'boolean' && patch.useSharedDaemon !== prevUseDaemon) {
@@ -1226,6 +1865,77 @@ async function handleApi(req, res, urlObj) {
     const cfg = getConfig();
     const resBark = await testBark(body.url || cfg.bark?.url, body.sound || cfg.bark?.sound);
     return sendJson(res, 200, resBark);
+  }
+
+  // --- Dual-Engine Peer Status & Handoff Box ---
+
+  if (p === '/api/peer/status' && method === 'GET') {
+    const fresh = urlObj.searchParams.get('fresh') === '1';
+    const status = await fetchPeerWorkbenchStatus({ fresh });
+    return sendJson(res, 200, status);
+  }
+
+  if (p === '/api/handoff' && method === 'POST') {
+    const body = await readJsonBody(req, 512 * 1024);
+    const threadId = String(body.sourceId || body.threadId || body.fromId || '').trim();
+    const manualSummary = typeof body.summary === 'string' ? body.summary.trim() : '';
+    const manualDiff = typeof body.diffSnippet === 'string' ? body.diffSnippet.trim() : '';
+
+    let extracted = { cwd: '', title: '', summary: '', diffSnippet: '' };
+    if (threadId && (!manualSummary || !body.cwd || !body.title || !manualDiff)) {
+      extracted = await extractThreadHandoffContext(threadId);
+    }
+
+    const cfg = getConfig();
+    const cwd = String(body.cwd || extracted.cwd || cfg.defaultCwd || '').trim();
+    let diffSnippet = manualDiff;
+    if (!diffSnippet && cwd) {
+      diffSnippet = await getCompactGitDiffSnippet(cwd, 3000).catch(() => '');
+    }
+    if (!diffSnippet) {
+      diffSnippet = extracted.diffSnippet || '';
+    }
+
+    const id = `ho_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+    const fromUrl = threadId ? `?thread=${encodeURIComponent(threadId)}` : '';
+    const record = {
+      id,
+      fromEngine: 'codex',
+      toEngine: String(body.toEngine || 'antigravity').trim() || 'antigravity',
+      fromId: threadId,
+      fromKind: 'thread',
+      fromUrl,
+      cwd,
+      title: String(body.title || extracted.title || 'Codex 会话交接').trim().slice(0, 160),
+      summary: (manualSummary || extracted.summary || '').slice(0, 12_000),
+      diffSnippet: diffSnippet.slice(0, 12_000),
+      sourceId: threadId,
+      createdAt: new Date().toISOString(),
+    };
+    saveHandoffRecord(record);
+    return sendJson(res, 200, { ok: true, id: record.id, handoff: record });
+  }
+
+  let m;
+
+  if ((m = p.match(/^\/api\/handoff\/([^/]+)$/)) && method === 'GET') {
+    const hid = decodeURIComponent(m[1]);
+    const record = loadHandoffRecord(hid);
+    if (!record) {
+      return sendJson(res, 404, { ok: false, error: '交接包不存在或已过期' });
+    }
+    const normalized = { ...record };
+    if (!normalized.fromId && normalized.sourceId) {
+      normalized.fromId = String(normalized.sourceId);
+    }
+    if (!normalized.fromUrl && normalized.fromId) {
+      if (normalized.fromEngine === 'codex') {
+        normalized.fromUrl = `?thread=${encodeURIComponent(normalized.fromId)}`;
+      } else if (normalized.fromEngine === 'antigravity') {
+        normalized.fromUrl = `?conv=${encodeURIComponent(normalized.fromId)}`;
+      }
+    }
+    return sendJson(res, 200, { ok: true, ...normalized, handoff: normalized });
   }
 
   // --- Codex Runtime ---
@@ -1312,13 +2022,15 @@ async function handleApi(req, res, urlObj) {
 
     const btwIds = loadBtwThreadIds();
     const annCache = loadAnnotationsCache();
+    const sqliteMetaMap = readThreadMetaMap();
+    const spawnSummary = readSpawnSummaryMap();
 
     const threads = [];
     const indexBatch = [];
     for (const raw of rawList) {
       if (!raw || !raw.id) continue;
       if (btwIds.has(raw.id)) continue;
-      const norm = normalizeThreadSummary(raw, annCache);
+      const norm = normalizeThreadSummary(raw, annCache, sqliteMetaMap, spawnSummary);
       if (archivedParam !== '1' && archivedParam !== 'true' && archivedParam !== 'all' && norm.archived) {
         continue;
       }
@@ -1405,8 +2117,6 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, thread });
   }
 
-  let m;
-
   if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'GET') {
     const tid = decodeURIComponent(m[1]);
     const includeTurns = urlObj.searchParams.get('turns') !== '0';
@@ -1462,7 +2172,7 @@ async function handleApi(req, res, urlObj) {
 
     const readRes = await codexBridge.readThread(tid, { includeTurns: false }).catch(() => null);
     const thread = readRes?.thread
-      ? normalizeThreadSummary(readRes.thread)
+      ? normalizeThreadSummary(readRes.thread, null, null, readSpawnSummaryMap())
       : { id: tid, ...annPatch };
 
     searchIndex.indexThread({
@@ -1638,6 +2348,63 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, { ok: true, queuedCount: queuedTurns.length, queuedTurns });
   }
 
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/queue\/([^/]+)\/promote$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const qid = decodeURIComponent(m[2]);
+    const queue = threadQueues.get(tid) || [];
+    const idx = queue.findIndex((q) => q.queueId === qid);
+    if (idx < 0) {
+      return sendJson(res, 404, { ok: false, error: '未找到指定排队消息' });
+    }
+
+    const [promoted] = queue.splice(idx, 1);
+    const live = codexBridge.getThreadLiveState(tid);
+    const isBusy = Boolean(live.activeTurnId || live.status === 'active');
+
+    if (isBusy) {
+      queue.unshift(promoted);
+      threadQueues.set(tid, queue);
+      const queuedTurns = queue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
+      broadcastSse({
+        type: 'turn_queued',
+        threadId: tid,
+        promotedId: qid,
+        queuedCount: queuedTurns.length,
+        queuedTurns,
+        ts: Date.now(),
+      });
+      try {
+        await codexBridge.interruptTurn(tid);
+      } catch {
+        const afterLive = codexBridge.getThreadLiveState(tid);
+        if (!afterLive.activeTurnId && afterLive.status !== 'active') {
+          await drainNextQueuedTurn(tid).catch(() => {});
+        }
+      }
+      const latestQueue = (threadQueues.get(tid) || []).map((q) => ({
+        queueId: q.queueId,
+        text: q.text,
+        createdAt: q.createdAt,
+      }));
+      return sendJson(res, 200, { ok: true, queuedCount: latestQueue.length, queuedTurns: latestQueue });
+    }
+
+    if (queue.length > 0) threadQueues.set(tid, queue);
+    else threadQueues.delete(tid);
+    const queuedTurns = queue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
+    broadcastSse({
+      type: 'turn_queued',
+      threadId: tid,
+      dequeuedId: promoted.queueId,
+      promotedId: qid,
+      queuedCount: queuedTurns.length,
+      queuedTurns,
+      ts: Date.now(),
+    });
+    await startTurnWithAutoResume(tid, promoted.turnOpts);
+    return sendJson(res, 200, { ok: true, queuedCount: queuedTurns.length, queuedTurns });
+  }
+
   if ((m = p.match(/^\/api\/threads\/([^/]+)\/interrupt$/)) && method === 'POST') {
     const tid = decodeURIComponent(m[1]);
     const body = await readJsonBody(req, 4096);
@@ -1722,8 +2489,9 @@ async function handleApi(req, res, urlObj) {
       : (body.btwId ? [body.btwId] : null);
     const merged = btwManager.merge(tid, { btwIds });
 
+    const sendToMain = body.sendToMain === true;
     let turnResult = null;
-    if (body.sendToMain === true) {
+    if (sendToMain) {
       turnResult = await dispatchTurnForThread(tid, {
         text: merged.prompt,
         mode: body.mode || undefined,
@@ -1731,6 +2499,7 @@ async function handleApi(req, res, urlObj) {
     }
     return sendJson(res, 200, {
       ok: true,
+      sent: sendToMain,
       prompt: merged.prompt,
       mergedIds: merged.mergedIds,
       entries: merged.entries,
@@ -1759,6 +2528,7 @@ async function handleApi(req, res, urlObj) {
   // --- Workspaces & Files ---
 
   if (p === '/api/workspaces' && method === 'GET') {
+    syncConfigFromShared();
     const cfg = getConfig();
     const discovered = [];
     const seen = new Set();
@@ -1823,18 +2593,40 @@ async function handleApi(req, res, urlObj) {
   if (p === '/api/workspace/fuzzy' && method === 'GET') {
     const query = (urlObj.searchParams.get('q') || urlObj.searchParams.get('query') || '').trim();
     const cwd = urlObj.searchParams.get('cwd') || getConfig().defaultCwd;
+    const resolvedCwd = path.resolve(cwd || getConfig().defaultCwd);
     const limit = Math.max(1, Math.min(100, Number(urlObj.searchParams.get('limit') || 30)));
     if (!query) {
-      return sendJson(res, 200, { ok: true, files: [] });
-    }
-    try {
-      const rpcRes = await codexBridge.fuzzyFileSearch({ query, roots: [cwd] });
-      const files = (Array.isArray(rpcRes?.files) ? rpcRes.files : []).slice(0, limit);
-      return sendJson(res, 200, { ok: true, source: 'codex', files });
-    } catch {
-      const files = localFuzzyFileSearch(cwd, query, limit);
+      const files = await localFuzzyFileSearch(resolvedCwd, '', Math.min(limit, 25));
       return sendJson(res, 200, { ok: true, source: 'local', files });
     }
+    try {
+      const rpcRes = await codexBridge.fuzzyFileSearch({ query, roots: [resolvedCwd] });
+      const rawFiles = Array.isArray(rpcRes?.files) ? rpcRes.files : [];
+      const files = rawFiles
+        .map((item) => normalizeFuzzyFileEntry(item, resolvedCwd))
+        .filter(Boolean)
+        .slice(0, limit);
+      if (files.length > 0) {
+        return sendJson(res, 200, { ok: true, source: 'codex', files });
+      }
+    } catch {
+      // Fallback to fast local fuzzy search below
+    }
+    const files = await localFuzzyFileSearch(resolvedCwd, query, limit);
+    return sendJson(res, 200, { ok: true, source: 'local', files });
+  }
+
+  if (p === '/api/workspace/git-status' && method === 'GET') {
+    const cwd = urlObj.searchParams.get('cwd') || getConfig().defaultCwd;
+    const status = await getGitStatus(cwd);
+    return sendJson(res, 200, status);
+  }
+
+  if (p === '/api/workspace/git-diff' && method === 'GET') {
+    const cwd = urlObj.searchParams.get('cwd') || getConfig().defaultCwd;
+    const file = urlObj.searchParams.get('file') || '';
+    const diffRes = await getGitDiff(cwd, file);
+    return sendJson(res, 200, diffRes);
   }
 
   // --- Uploads ---
@@ -1967,8 +2759,10 @@ codexBridge.connect().then(async () => {
       });
     if (batch.length > 0) searchIndex.indexThreadsBatch(batch);
   } catch {}
+  scheduleFtsBackfill(FTS_BACKFILL_INITIAL_DELAY_MS);
 }).catch((err) => {
   console.warn(`[codex-lan] 初始连接 Codex app-server 失败（将在请求时或后台重试）: ${err?.message || err}`);
+  scheduleFtsBackfill(FTS_BACKFILL_INITIAL_DELAY_MS * 2);
 });
 
 let shuttingDown = false;
@@ -1977,6 +2771,11 @@ async function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log(`\n[codex-lan] 收到 ${signal}，正在优雅关闭...`);
   clearInterval(heartbeatTimer);
+  if (ftsBackfillTimer) {
+    clearTimeout(ftsBackfillTimer);
+    ftsBackfillTimer = null;
+  }
+  try { sqliteWatcher.stop(); } catch {}
   for (const res of sseClients) {
     try { res.end(); } catch {}
   }

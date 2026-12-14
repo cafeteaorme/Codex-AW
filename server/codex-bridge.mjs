@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const CLIENT_INFO = {
   name: 'codex-lan',
   title: 'Codex LAN',
-  version: '1.0.1',
+  version: '1.2.0',
 };
 
 const DEFAULT_RPC_TIMEOUT_MS = 45_000;
@@ -635,23 +635,27 @@ export class CodexBridge extends EventEmitter {
 
     this.emit('approval_requested', entry);
 
-    // Fire Bark push notification
-    if (kind === 'user_input') {
-      notifyCodexEvent('user_input', {
-        title: 'Codex 等待你的回答',
-        body: summary,
-      }).catch(() => {});
-    } else if (kind === 'command_approval' || kind === 'file_approval' || kind === 'permissions_approval' || kind === 'mcp_elicitation') {
-      const labelMap = {
-        command_approval: 'Codex 请求执行命令',
-        file_approval: 'Codex 请求修改文件',
-        permissions_approval: 'Codex 请求扩展权限',
-        mcp_elicitation: 'MCP 工具请求确认',
-      };
-      notifyCodexEvent('approval', {
-        title: labelMap[kind] || 'Codex 请求审批',
-        body: summary,
-      }).catch(() => {});
+    // Fire Bark push notification (skip hidden BTW threads)
+    if (!threadId || !isBtwThreadId(threadId)) {
+      if (kind === 'user_input') {
+        notifyCodexEvent('user_input', {
+          title: 'Codex 等待你的回答',
+          body: summary,
+          threadId: threadId || '',
+        }).catch(() => {});
+      } else if (kind === 'command_approval' || kind === 'file_approval' || kind === 'permissions_approval' || kind === 'mcp_elicitation') {
+        const labelMap = {
+          command_approval: 'Codex 请求执行命令',
+          file_approval: 'Codex 请求修改文件',
+          permissions_approval: 'Codex 请求扩展权限',
+          mcp_elicitation: 'MCP 工具请求确认',
+        };
+        notifyCodexEvent('approval', {
+          title: labelMap[kind] || 'Codex 请求审批',
+          body: summary,
+          threadId: threadId || '',
+        }).catch(() => {});
+      }
     }
   }
 
@@ -753,12 +757,14 @@ export class CodexBridge extends EventEmitter {
             notifyCodexEvent('error', {
               title: 'Codex 任务出错',
               body: errMsg.slice(0, 260),
+              threadId: threadId || '',
             }).catch(() => {});
           } else if (turn.status !== 'interrupted') {
             const preview = String(finalReplyPreview || '当前轮次已完成回复').replace(/\s+/g, ' ').trim();
             notifyCodexEvent('complete', {
               title: 'Codex 回复已完成',
               body: preview.slice(0, 260),
+              threadId: threadId || '',
             }).catch(() => {});
           }
         }
@@ -974,10 +980,11 @@ export class CodexBridge extends EventEmitter {
         if (this.listenerCount('error') > 0) {
           this.emit('error', payload);
         }
-        if (!payload.willRetry) {
+        if (!payload.willRetry && (!threadId || !isBtwThreadId(threadId))) {
           notifyCodexEvent('error', {
             title: 'Codex 运行异常',
             body: String(payload.error?.message || '发生未知错误').slice(0, 260),
+            threadId: threadId || '',
           }).catch(() => {});
         }
         break;

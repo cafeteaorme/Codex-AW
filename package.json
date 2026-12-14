@@ -1,6 +1,6 @@
 {
   "name": "codex-web",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "description": "纯内网网页版 OpenAI Codex 工作台（iPhone / iPad / 桌面浏览器直连，零外部 npm 依赖，基于 Codex App-Server JSON-RPC v2 与 AI Agent 一键部署）",
   "type": "module",
   "license": "MIT",

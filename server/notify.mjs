@@ -1,6 +1,31 @@
-import { getConfig } from './config.mjs';
+import { getConfig, getNetworkAddresses } from './config.mjs';
 
 const PLACEHOLDER_SEGMENTS = new Set(['title', 'body', 'subtitle', 'content', '这里改成你自己的推送内容', '推送内容']);
+
+export function resolvePublicBaseUrl() {
+  const cfg = getConfig();
+  const explicit = String(cfg.publicBaseUrl || process.env.CODEX_LAN_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(explicit)) return explicit;
+
+  const port = Number(process.env.CODEX_LAN_PORT || cfg.port || 8788);
+  const addrs = getNetworkAddresses(port);
+  const candidate = addrs.tailscale?.[0]?.url || addrs.lan?.[0]?.url || '';
+  return candidate ? candidate.replace(/\/+$/, '') : '';
+}
+
+export function buildThreadDeepLink(threadId = '') {
+  const base = resolvePublicBaseUrl();
+  if (!base) return '';
+  try {
+    const u = new URL(base.endsWith('/') ? base : `${base}/`);
+    if (threadId) {
+      u.searchParams.set('thread', String(threadId));
+    }
+    return u.toString();
+  } catch {
+    return threadId ? `${base}/?thread=${encodeURIComponent(String(threadId))}` : base;
+  }
+}
 
 export function normalizeBarkEndpoint(rawUrl) {
   const trimmed = String(rawUrl || '').trim();
@@ -113,26 +138,29 @@ export async function sendBark({ title, body, group = 'Codex', url = '', sound =
   }
 }
 
-export async function notifyCodexEvent(kind, { title, body, url = '' } = {}) {
+export async function notifyCodexEvent(kind, { title, body, url = '', threadId = '' } = {}) {
   const cfg = getConfig();
   const bark = cfg.bark || {};
   if (!bark.enabled || !bark.url) return { sent: false, reason: 'disabled' };
 
+  const events = bark.events && typeof bark.events === 'object' ? bark.events : {};
   const flagMap = {
-    complete: bark.notifyOnComplete !== false,
-    approval: bark.notifyOnApproval !== false,
-    user_input: bark.notifyOnUserInput !== false,
-    error: bark.notifyOnError !== false,
+    complete: typeof events.complete === 'boolean' ? events.complete : bark.notifyOnComplete !== false,
+    approval: typeof events.approval === 'boolean' ? events.approval : bark.notifyOnApproval !== false,
+    user_input: typeof events.user_input === 'boolean' ? events.user_input : bark.notifyOnUserInput !== false,
+    error: typeof events.error === 'boolean' ? events.error : bark.notifyOnError !== false,
   };
   if (kind in flagMap && !flagMap[kind]) {
     return { sent: false, reason: `muted:${kind}` };
   }
 
+  const targetUrl = String(url || '').trim() || buildThreadDeepLink(threadId);
+
   return sendBark({
     title: title || 'Codex LAN',
     body: body || title || 'Codex 状态更新',
     group: 'Codex',
-    url,
+    url: targetUrl,
     sound: bark.sound || 'bell',
   });
 }
@@ -146,6 +174,7 @@ export async function testBark(customUrl, sound = 'bell') {
     title: 'Codex 内网版',
     body: 'Bark 推送测试成功！任务完成、等待审批、需要输入或发生异常时将实时推送摘要。',
     group: 'Codex',
+    url: resolvePublicBaseUrl(),
     sound,
     extraParams: target.extraParams,
     deviceKey: target.deviceKey,

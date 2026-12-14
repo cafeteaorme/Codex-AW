@@ -174,7 +174,8 @@ export class SearchIndex {
         body TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL DEFAULT 0,
         content_hash TEXT NOT NULL DEFAULT '',
-        archived INTEGER NOT NULL DEFAULT 0
+        archived INTEGER NOT NULL DEFAULT 0,
+        partial INTEGER NOT NULL DEFAULT 1
       );
 
       CREATE INDEX IF NOT EXISTS idx_threads_meta_updated ON threads_meta(updated_at DESC);
@@ -189,25 +190,36 @@ export class SearchIndex {
       );
     `);
 
+    // Safe schema migration for existing search.db files without `partial` column
+    try {
+      const cols = new Set(this.db.prepare('PRAGMA table_info(threads_meta)').all().map((c) => String(c?.name || '')));
+      if (!cols.has('partial')) {
+        this.db.exec('ALTER TABLE threads_meta ADD COLUMN partial INTEGER NOT NULL DEFAULT 1');
+      }
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_threads_meta_partial ON threads_meta(partial, updated_at DESC)');
+    } catch {}
+
     this._stmts = {
       getMeta: this.db.prepare(
-        'SELECT thread_id, title, cwd, body, updated_at, content_hash, archived FROM threads_meta WHERE thread_id = ?',
+        'SELECT thread_id, title, cwd, body, updated_at, content_hash, archived, partial FROM threads_meta WHERE thread_id = ?',
       ),
       upsertMeta: this.db.prepare(`
-        INSERT INTO threads_meta (thread_id, title, cwd, body, updated_at, content_hash, archived)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO threads_meta (thread_id, title, cwd, body, updated_at, content_hash, archived, partial)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
           title = excluded.title,
           cwd = excluded.cwd,
           body = excluded.body,
           updated_at = excluded.updated_at,
           content_hash = excluded.content_hash,
-          archived = excluded.archived
+          archived = excluded.archived,
+          partial = excluded.partial
       `),
       deleteFts: this.db.prepare('DELETE FROM threads_fts WHERE thread_id = ?'),
       insertFts: this.db.prepare('INSERT INTO threads_fts (thread_id, title, cwd, body) VALUES (?, ?, ?, ?)'),
       deleteMeta: this.db.prepare('DELETE FROM threads_meta WHERE thread_id = ?'),
-      countMeta: this.db.prepare('SELECT COUNT(*) AS cnt FROM threads_meta'),
+      countMeta: this.db.prepare('SELECT COUNT(*) AS cnt, SUM(CASE WHEN partial = 1 THEN 1 ELSE 0 END) AS partialCnt FROM threads_meta'),
+      listPartial: this.db.prepare('SELECT thread_id AS threadId FROM threads_meta WHERE partial = 1 ORDER BY updated_at DESC LIMIT ?'),
       searchFts: this.db.prepare(`
         SELECT
           m.thread_id AS threadId,
@@ -272,19 +284,59 @@ export class SearchIndex {
       ? (entry.archived ? 1 : 0)
       : Number(prev?.archived || 0);
 
+    const nextPartial = entry.partial ? (prev ? Number(prev.partial ?? 1) : 1) : 0;
+
     const hash = crypto
       .createHash('sha1')
       .update(`${title}\0${cwd}\0${body}\0${archived}`)
       .digest('hex');
 
-    if (prev && prev.content_hash === hash && Number(prev.updated_at) === updatedAt) {
+    if (
+      prev
+      && prev.content_hash === hash
+      && Number(prev.updated_at) === updatedAt
+      && Number(prev.partial ?? 1) === nextPartial
+    ) {
       return false;
     }
 
-    this._stmts.upsertMeta.run(threadId, title, cwd, body, updatedAt, hash, archived);
+    this._stmts.upsertMeta.run(threadId, title, cwd, body, updatedAt, hash, archived, nextPartial);
     this._stmts.deleteFts.run(threadId);
     this._stmts.insertFts.run(threadId, title, cwd, body);
     return true;
+  }
+
+  getPartialThreadIds(limit = 25) {
+    if (!this.db) return [];
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 25));
+    try {
+      return this._stmts.listPartial.all(safeLimit).map((r) => String(r.threadId || '')).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  getNeedsBackfillIds(candidates = [], limit = 25) {
+    if (!this.db || !Array.isArray(candidates) || candidates.length === 0) return [];
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 25));
+    const needed = [];
+    const seen = new Set();
+    for (const cand of candidates) {
+      if (needed.length >= safeLimit) break;
+      const threadId = typeof cand === 'string' ? cand.trim() : String(cand?.threadId || cand?.id || '').trim();
+      if (!threadId || seen.has(threadId)) continue;
+      seen.add(threadId);
+      const prev = this._stmts.getMeta.get(threadId);
+      if (!prev || Number(prev.partial ?? 1) === 1) {
+        needed.push(threadId);
+        continue;
+      }
+      const candUpdatedMs = typeof cand === 'object' ? normalizeTimestampMs(cand.updatedAt || cand.updatedAtMs) : 0;
+      if (candUpdatedMs > 0 && candUpdatedMs > Number(prev.updated_at || 0) + 2000) {
+        needed.push(threadId);
+      }
+    }
+    return needed;
   }
 
   indexThreadsBatch(entries = []) {
@@ -386,10 +438,14 @@ export class SearchIndex {
   }
 
   getStats() {
-    if (!this.db) return { totalThreads: 0, dbPath: this.dbPath };
+    if (!this.db) return { totalThreads: 0, fullIndexedThreads: 0, partialThreads: 0, dbPath: this.dbPath };
     const row = this._stmts.countMeta.get();
+    const totalThreads = Number(row?.cnt || 0);
+    const partialThreads = Number(row?.partialCnt || 0);
     return {
-      totalThreads: Number(row?.cnt || 0),
+      totalThreads,
+      fullIndexedThreads: Math.max(0, totalThreads - partialThreads),
+      partialThreads,
       dbPath: this.dbPath,
     };
   }

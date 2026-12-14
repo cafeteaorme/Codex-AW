@@ -6875,3 +6875,859 @@ body.composer-extras-open .scroll-bottom-btn {
     grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   }
 }
+
+/* ==========================================================================
+   Codex LAN v1.1.0 — Process Step Groups, Sub-Threads, Brand Update & Peer UI
+   100% CSS Custom Property Tokens · Zero Hardcoded Component Colors
+   ========================================================================== */
+
+/* Brand Update Button & NEW Badge */
+.brand-update-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 5px 2px 2px;
+  margin-left: -2px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: inherit;
+  min-width: 0;
+  flex-shrink: 1;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+.brand-update-btn:active {
+  transform: scale(0.97);
+}
+.brand-update-btn.has-update {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+.brand-new-badge {
+  position: absolute;
+  top: -6px;
+  right: -7px;
+  z-index: 2;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  border: 1.5px solid var(--bg-elev);
+  pointer-events: none;
+  box-shadow: var(--shadow);
+}
+.update-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.update-confirm-ver {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  color: var(--text);
+}
+.update-confirm-warn {
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+/* Turn Block Rhythm & Collapsible Process Step Groups */
+.codex-turn-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.codex-step-group {
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  overflow: hidden;
+  transition: border-color 0.16s ease;
+}
+.codex-step-group.is-running {
+  border-color: var(--accent-border);
+}
+.codex-step-group.has-error {
+  border-color: var(--danger-border);
+}
+.codex-step-group-head {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-soft);
+  text-align: left;
+  background: var(--bg-subtle);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.codex-step-group:not(.is-collapsed) > .codex-step-group-head .codex-card-chevron {
+  transform: rotate(90deg);
+}
+.codex-step-group-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.codex-step-group-body {
+  border-top: 1px solid var(--border);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: var(--bg-subtle);
+}
+.codex-step-group.is-collapsed > .codex-step-group-body {
+  display: none;
+}
+
+/* Multi-Agent Parent / Child Sub-Thread Chips Bar */
+.codex-subthreads-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.subthreads-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.subthreads-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.subthreads-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.subthread-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.subthread-chip.is-parent {
+  align-self: flex-start;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.subthread-chip.is-running {
+  border-color: var(--ok-border);
+}
+.subthread-chip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+/* Dual-Engine Peer Switch Pill (Sidebar Footer) */
+.peer-switch-pill {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 11px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-soft);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.peer-switch-pill.is-online {
+  border-color: var(--accent-border);
+}
+.peer-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+.peer-dot.online {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+.peer-dot.offline {
+  background: var(--text-dim);
+}
+.peer-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.peer-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.peer-badge.is-live {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: var(--ok-border);
+}
+.peer-badge.is-warn {
+  background: var(--confirm-soft);
+  color: var(--confirm);
+  border-color: var(--confirm-border);
+}
+.peer-arrow {
+  display: inline-flex;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+
+/* Incoming Handoff Draft Banner above Composer */
+.handoff-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--accent-border);
+}
+.handoff-banner-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.handoff-banner-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.handoff-banner-cwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handoff-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handoff-banner-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* 3-Channel Refined SFX Settings List */
+.sfx-channel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.sfx-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sfx-channel-copy {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.sfx-channel-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.sfx-channel-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .brand-update-btn:hover {
+    background: var(--bg-hover);
+  }
+  .codex-step-group-head:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .subthread-chip:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-border);
+    color: var(--text);
+  }
+  .peer-switch-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-border);
+  }
+  .msg-time-chip:hover {
+    color: var(--text-soft);
+    background: var(--bg-hover);
+  }
+}
+
+@media (pointer: coarse) {
+  .codex-step-group-head,
+  .peer-switch-pill,
+  .subthread-chip {
+    min-height: 44px;
+  }
+  .msg-time-chip {
+    min-height: 36px;
+    padding: 4px 8px;
+  }
+}
+
+/* ==========================================================================
+   Codex LAN v1.2.0 — Parity, Sub-Thread Folding, Draft, Git Diff, @/$ & Polish
+   100% CSS Custom Property Tokens · Zero backdrop-filter · Fine-Pointer Hover
+   ========================================================================== */
+
+/* Sidebar Sub-Thread Folding Pill & Inline Child List */
+.subthread-fold-pill {
+  margin-top: 4px;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.subthread-fold-pill.is-open,
+.subthread-fold-pill.has-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+.sidebar-subthread-list {
+  margin: 2px 0 6px 14px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sidebar-subthread-item {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.sidebar-subthread-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text);
+  font-weight: 600;
+}
+.sidebar-subthread-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sidebar-subthread-role {
+  font-size: 12px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+/* Lightweight Draft Mode Banner & Welcome Workspace Selection */
+.draft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--accent-border);
+  flex-wrap: wrap;
+}
+.draft-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.draft-banner-cwd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-banner-title {
+  font-size: 12.5px;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-banner-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.draft-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ws-card.is-selected {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+/* Drag-and-Drop Overlay */
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  background: var(--overlay-scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  pointer-events: none;
+}
+.drop-overlay-card {
+  max-width: 380px;
+  width: 100%;
+  padding: 28px 22px;
+  border-radius: 18px;
+  background: var(--bg-popover);
+  border: 2px dashed var(--accent);
+  box-shadow: var(--shadow);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.drop-overlay-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.drop-overlay-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+.drop-overlay-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* Real-Time Read-Only Git Changes Panel */
+.git-meta-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.git-actions-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.git-file-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.git-file-item {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.git-file-item.is-open {
+  border-color: var(--accent-border);
+}
+.git-file-row {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-soft);
+  transition: background 0.12s ease;
+}
+.git-file-item.is-open > .git-file-row .codex-card-chevron {
+  transform: rotate(90deg);
+}
+.git-file-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.git-st-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.git-st-M { background: var(--confirm-soft); color: var(--confirm); }
+.git-st-A { background: var(--ok-soft); color: var(--ok); }
+.git-st-D { background: var(--danger-soft); color: var(--danger); }
+.git-st-R { background: var(--violet-soft); color: var(--violet); }
+.git-st-Q { background: var(--accent-soft); color: var(--accent-text); }
+.git-file-diff-body {
+  border-top: 1px solid var(--border);
+}
+.git-file-diff-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 9px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.git-file-diff-note {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.btn.is-git-dirty {
+  background: var(--confirm-soft);
+  border-color: var(--confirm-border);
+  color: var(--confirm);
+}
+
+/* Inline @ File & $ Skill Autocomplete Popover */
+.at-skill-popover {
+  padding: 6px;
+  background: var(--bg-popover);
+}
+.at-skill-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+.at-skill-list {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.at-skill-item.active {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+}
+.at-skill-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.at-skill-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.popover-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.popover-row-wrap + .popover-row-wrap {
+  margin-top: 6px;
+}
+
+/* Long Conversation Pagination Button */
+.chat-load-earlier-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 4px 0 8px;
+}
+.chat-load-earlier-btn {
+  border-radius: 999px;
+  padding: 0 14px;
+}
+
+/* Turn-Level Fork / Revert Action Bar */
+.turn-block-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: -2px;
+  padding: 0 2px;
+  flex-wrap: wrap;
+}
+.turn-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.turn-act-btn.is-danger {
+  color: var(--text-muted);
+}
+
+/* Exact Word-Level In-Thread Search Highlight (<mark>) */
+mark.chat-search-mark {
+  background: var(--mark-bg);
+  color: var(--mark-ink);
+  padding: 0 2px;
+  border-radius: 3px;
+}
+mark.chat-search-mark.is-active-hit {
+  background: var(--accent);
+  color: var(--cta-ink);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* Tools Tab Live Search & Starred Skills */
+.tools-search-bar {
+  margin-bottom: 10px;
+}
+.tool-row-card.is-fav {
+  border-color: var(--accent-border);
+}
+.tool-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* BTW Entry Card Polish */
+.btw-entry-card.is-running {
+  border-color: var(--accent-border);
+}
+.btw-entry-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+/* Changelog Structured Section Blocks */
+.cl-section-block + .cl-section-block {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.cl-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.cl-section-heading {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+/* Fine-Pointer Hover Isolation for v1.2.0 Components */
+@media (hover: hover) and (pointer: fine) {
+  .subthread-fold-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-border);
+    color: var(--text);
+  }
+  .sidebar-subthread-item:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .proj-group-add:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+  .git-file-row:hover {
+    background: var(--bg-hover);
+  }
+  .at-skill-item:hover {
+    background: var(--bg-hover);
+  }
+  .codex-turn-block .turn-block-actions {
+    opacity: 0.25;
+    transition: opacity 0.15s ease;
+  }
+  .codex-turn-block:hover .turn-block-actions,
+  .codex-turn-block:focus-within .turn-block-actions {
+    opacity: 1;
+  }
+  .turn-act-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .turn-act-btn.is-danger:hover {
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+    color: var(--danger);
+  }
+}
+
+/* Coarse-Pointer Touch Targets >= 44px */
+@media (pointer: coarse) {
+  .proj-group-add {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+  .subthread-fold-pill,
+  .sidebar-subthread-item,
+  .git-file-row,
+  .turn-act-btn {
+    min-height: 40px;
+  }
+  #toolsSearchInput,
+  #skillPopoverSearch,
+  #tplPopoverSearch {
+    font-size: 16px;
+  }
+}
+
+/* Compact Topbar on Small Mobile Screens (<= 560px) */
+@media (max-width: 560px) {
+  .topbar-git-btn {
+    display: none;
+  }
+  #backParentBtn span {
+    display: none;
+  }
+  #backParentBtn {
+    padding: 3px 8px;
+  }
+}

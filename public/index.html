@@ -7,6 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Codex Web" />
   <meta name="theme-color" content="#070d0f" />
+  <meta name="app-version" content="v1.2.0" />
   <title>Codex Web</title>
   <link rel="manifest" href="manifest.webmanifest" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
@@ -47,9 +48,12 @@
       <div class="sidebar-top">
         <div class="brand-row">
           <div class="brand-left">
-            <img src="icon.svg" alt="Codex Web" />
-            <span class="brand-title">Codex Web</span>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.0.1</button>
+            <button id="brandUpdateBtn" type="button" class="brand-update-btn" title="点击检查或更新工作台版本" aria-label="Codex LAN 版本检查与更新">
+              <img src="icon.svg" alt="Codex Web" />
+              <span class="brand-title">Codex Web</span>
+              <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
+            </button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.2.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="globalSearchBtn" type="button" class="icon-btn sidebar-compact-btn" title="全局全文检索 (Cmd+K)" aria-label="全局检索"></button>
@@ -70,10 +74,11 @@
           </div>
           <div id="sidebarSortControl" class="sort-pill-wrap">
             <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换线程排序方式">
-              <span id="sidebarSortLabel">置顶 + 最近活动</span>
+              <span id="sidebarSortLabel">置顶 + 活跃优先</span>
             </button>
             <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="线程排序方式">
-              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="pinned_updated">置顶 + 最近活动</button>
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">置顶 + 活跃优先</button>
+              <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="pinned_updated">置顶 + 最近活动</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
             </div>
           </div>
@@ -91,6 +96,12 @@
       <div id="sidebarList" class="sidebar-scroll"></div>
 
       <div class="sidebar-footer">
+        <button id="peerSwitchBtn" type="button" class="peer-switch-pill hidden" title="切换到 Antigravity 工作台" aria-label="切换到 Antigravity 工作台">
+          <span class="peer-dot"></span>
+          <span id="peerSwitchLabel" class="peer-label">Antigravity</span>
+          <span id="peerActivityBadge" class="peer-badge hidden"></span>
+          <span id="peerSwitchArrow" class="peer-arrow"></span>
+        </button>
         <div id="rateLimitPopover" class="quota-tips-popover hidden" role="dialog" aria-label="账号限额与用量详情"></div>
         <div id="rateLimitMini" class="quota-mini" role="button" tabindex="0" aria-expanded="false" aria-controls="rateLimitPopover" title="点击展开账号 Rate Limits 与 Token 用量">
           <div class="qm-loading">限额加载中...</div>
@@ -111,7 +122,9 @@
           <div id="stageSub" class="topbar-sub">正在连接 Codex App Server...</div>
         </div>
         <div class="topbar-controls">
-          <button id="activeTasksPill" type="button" class="pill-badge live hidden" title="查看进行中与待审批线程"></button>
+          <button id="backParentBtn" type="button" class="pill-badge desktop hidden" title="返回父线程" aria-label="返回父线程"></button>
+          <button id="activeTasksPill" type="button" class="pill-badge live hidden" title="查看进行中与待处理线程"></button>
+          <button id="gitChangesTopBtn" type="button" class="pill-badge topbar-git-btn hidden" title="查看工作区实时 Git 变更" aria-label="Git 变更"></button>
           <button id="connModePill" type="button" class="pill-badge conn-mode-pill" title="点击查看 Codex 连接详情或重连">
             <span class="dot"></span>
             <span id="connModeLabel" class="conn-label">连接中</span>
@@ -145,6 +158,14 @@
         <div id="chatInner" class="chat-inner"></div>
       </section>
 
+      <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+        <div class="drop-overlay-card">
+          <div id="dropOverlayIcon" class="drop-overlay-icon"></div>
+          <div class="drop-overlay-title">释放以上传图片或文件附件</div>
+          <div class="drop-overlay-sub">支持多文件与截图自动附加至当前输入框</div>
+        </div>
+      </div>
+
       <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到底部" aria-label="回到底部">
         <span class="unread-dot hidden" id="scrollUnreadDot"></span>
       </button>
@@ -153,6 +174,7 @@
       <footer id="composerWrap" class="composer-wrap">
         <div class="composer-inner">
           <div id="slashPopover" class="slash-popover hidden"></div>
+          <div id="atSkillPopover" class="slash-popover at-skill-popover hidden" role="listbox" aria-label="文件与技能自动补全"></div>
           <div id="skillPopover" class="workbench-popover hidden" role="dialog" aria-label="Codex 技能与 MCP 工具"></div>
           <div id="tplPopover" class="workbench-popover hidden" role="dialog" aria-label="共享 Prompt 模板库"></div>
           <div id="modelPopover" class="model-popover hidden" role="dialog" aria-label="选择模型与推理强度"></div>
@@ -183,9 +205,11 @@
               <button id="sandboxBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换沙盒隔离权限"></button>
               <button id="approvalPolicyBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换命令与写入审批策略"></button>
             </div>
-            <span id="ctxUsageBadge" class="composer-ctx-readout">0 tok</span>
+            <span id="ctxUsageBadge" class="composer-ctx-readout hidden"></span>
           </div>
 
+          <div id="draftBanner" class="draft-banner hidden" role="region" aria-label="新建草稿工作区"></div>
+          <div id="handoffBanner" class="handoff-banner hidden" role="region" aria-label="跨引擎交接草稿"></div>
           <div id="queueStrip" class="queue-strip hidden" aria-live="polite"></div>
           <div id="attachStrip" class="attach-strip hidden"></div>
 

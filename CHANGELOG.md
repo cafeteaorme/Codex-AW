@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.2.0] - 2026-12-14
+
+### 新增功能
+- **4 态侧栏状态、3 档活跃优先排序与子线程折叠收纳**：统一侧栏 4 态语义指示（`待审批` / `待确认` / `运行中` / `空闲`，区分提问与审批）与 3 档排序（默认 `置顶 + 活跃优先`，含独立置顶组、活跃项目上浮与时间分桶）；顶栏状态胶囊支持打开「进行中与待处理线程」总览弹窗，补齐项目快捷 `+` 新建、桌面悬停置顶/星标与侧栏即时 FTS5 正文片段命中预览；派生子线程折叠收纳在父卡 `N 子线程` 下并支持一键返回父线程。
+- **实时只读 Git 变更面板与 Diff 审阅（`server/git-inspector.mjs`）**：新增严格只读 `GET /api/workspace/git-status` 与 `GET /api/workspace/git-diff` 接口（零写操作、支持未跟踪文件 Unified 预览），实时展示当前分支、变更文件清单（`M/A/D/R/?` 与 `+N/-M`）及语法着色 Diff，一键触发「让 AI 审查当前变更」或复制 Diff。
+- **输入框 `@` 文件与 `$` Skill 自动补全、轻量草稿态与轮次级 Fork / Revert**：`@` 实时模糊检索工作区文件并附带原生 `mention` 项（自动过滤 `.git/` 与 `node_modules/`），`$` 唤起本地 Skills（收藏置顶）；新建会话采用轻量草稿态（首句再建线程），支持按线程草稿缓存、剪贴板贴图与拖拽上传；支持从任意历史轮次分叉（`lastTurnId`）或回滚至该轮前（`beforeTurnId`）。
+
+### 体验优化
+- **队列控制、长对话检索、BTW 双合并模式与设置增强**：待发队列支持单条取消与插队；长对话超过 24 轮分段折叠，对话内搜索支持 `<mark>` 词级高亮；BTW 新增角标与「直接发入主线 / 填入输入框」双模式合并；Changelog 升级彩色标签时间轴；设置页新增 4 档字号实时预览、Bark 分事件开关与 `publicBaseUrl` 配置；工具箱支持搜索与星标收藏；Handoff 自动附带工作区精简 Git Diff 与原会话回跳链接；移动端切回前台与 SSE 重连自动静默恢复，更新 Service Worker 缓存至 `codex-lan-v1.2.0`。
+
+## [1.1.0] - 2026-12-14
+
+### 新增与架构升级
+- **只读 Codex SQLite 桥接与实时同步（`server/codex-sqlite.mjs`）**：基于 Node 内置 `node:sqlite` 只读接入本地 Codex 状态库（缺失或表结构不同时静默降级），自动为历史会话回填真实 `tokenUsage`、`gitBranch`、`model` 与 `reasoningEffort`（彻底消除历史线程显示 `0 tok` 的问题）；读取 `thread_spawn_edges` 支持多 Agent 父子线程下钻跳转；内置 3 秒轻量轮询监听，即使在独立托管模式下也能实时捕获桌面 App / CLI 的会话更新并推送 `thread_updated` SSE。
+- **后台增量 FTS5 全文索引回填**：启动 5 秒后限流补全未索引与 `partial=1` 历史线程正文，使全局搜索覆盖完整历史对话与命令输出。
+- **可选对端工作台联动与原子交接箱（Handoff）**：新增 `GET /api/peer/status`（可配 `peerWorkbenchUrl`，未配置或不可达时静默隐藏）、`POST /api/handoff` 与 `GET /api/handoff/:id`（`0600` 权限原子存储 + 24 小时自动清理，支持按 `threadId` 自动抽取近期上下文与 Diff 片段），并支持 Bark 通知携带 `?thread=<id>` 深链直达指定会话。
+- **过程步骤折叠组、时间戳与 3 通道独立微音效**：`GET /api/threads/:id` 补齐轮次 `startedAt / completedAt / createdAt` 时间戳供前端渲染消息时间与跨天日期分割线；前端升级过程步骤自动折叠组、修复推理标题 XSS 与原始 Markdown 残留、修复工具页签空态竞态、支持 3 通道独立微音效与非侵入式版本更新守卫。
+
+### 修复与体验优化
+- **BTW 合并后自动清理**：`POST /api/threads/:id/btw/merge` 生成合并提示词后自动移除已合并条目（保留未合并与运行中条目）并广播 `btw_updated` SSE，多端即时同步清理状态。
+
 ## [1.0.1] - 2026-12-14
 
 ### 修复与体验优化（6 档全设备 UI 适配全面修复）

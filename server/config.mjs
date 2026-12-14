@@ -20,6 +20,113 @@ const MAX_LOGIN_FAILS = 6;
 const LOCKOUT_MS = 30 * 1000;
 
 const loginAttempts = new Map(); // ip -> { count, until }
+let sharedSyncAdapter = null;
+
+export function registerSharedSyncAdapter(adapter) {
+  sharedSyncAdapter = adapter && typeof adapter === 'object' ? adapter : null;
+}
+
+function normalizeBarkEvents(bark = {}, fallbackBark = {}) {
+  const inEv = bark?.events && typeof bark.events === 'object' ? bark.events : {};
+  const fbEv = fallbackBark?.events && typeof fallbackBark.events === 'object' ? fallbackBark.events : {};
+  const resolveFlag = (evKey, legacyKey) => {
+    if (typeof inEv[evKey] === 'boolean') return inEv[evKey];
+    if (typeof bark?.[legacyKey] === 'boolean') return bark[legacyKey];
+    if (typeof fbEv[evKey] === 'boolean') return fbEv[evKey];
+    if (typeof fallbackBark?.[legacyKey] === 'boolean') return fallbackBark[legacyKey];
+    return true;
+  };
+  return {
+    complete: resolveFlag('complete', 'notifyOnComplete'),
+    approval: resolveFlag('approval', 'notifyOnApproval'),
+    user_input: resolveFlag('user_input', 'notifyOnUserInput'),
+    error: resolveFlag('error', 'notifyOnError'),
+  };
+}
+
+function normalizeOptionalHttpUrl(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (str.toLowerCase() === 'off' || str.toLowerCase() === 'none' || str.toLowerCase() === 'disabled') {
+    return 'disabled';
+  }
+  try {
+    const u = new URL(str);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function syncConfigFromShared() {
+  if (!sharedSyncAdapter || typeof sharedSyncAdapter.read !== 'function') return null;
+  try {
+    const shared = sharedSyncAdapter.read();
+    if (!shared || typeof shared !== 'object') return null;
+    const cfg = readJsonSafe(CONFIG_FILE, null);
+    if (!cfg) return null;
+
+    let changed = false;
+    const next = { ...cfg };
+
+    // 1. Bidirectional pinnedWorkspaces sync (newer timestamp wins, or seed if local has none)
+    if (Array.isArray(shared.pinnedWorkspaces) && shared.pinnedWorkspaces.length > 0) {
+      const sharedTs = Date.parse(shared.pinnedWorkspacesUpdatedAt || '') || 0;
+      const localTs = Date.parse(cfg.pinnedWorkspacesUpdatedAt || '') || 0;
+      if (sharedTs > localTs) {
+        next.pinnedWorkspaces = shared.pinnedWorkspaces.slice(0, 30);
+        next.pinnedWorkspacesUpdatedAt = shared.pinnedWorkspacesUpdatedAt;
+        changed = true;
+      } else if (!localTs && Array.isArray(cfg.pinnedWorkspaces)) {
+        const seen = new Set(cfg.pinnedWorkspaces.map((w) => (w?.path ? path.resolve(w.path) : '')).filter(Boolean));
+        const merged = [...cfg.pinnedWorkspaces];
+        for (const sw of shared.pinnedWorkspaces) {
+          if (!sw?.path) continue;
+          const norm = path.resolve(sw.path);
+          if (!seen.has(norm)) {
+            seen.add(norm);
+            merged.push({ name: sw.name || path.basename(norm) || norm, path: norm });
+          }
+        }
+        if (merged.length !== cfg.pinnedWorkspaces.length) {
+          next.pinnedWorkspaces = merged.slice(0, 30);
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Bidirectional Bark sync (adopt shared Bark URL/settings when newer or local URL is empty)
+    if (shared.bark && typeof shared.bark === 'object' && shared.bark.url) {
+      const sharedBarkTs = Date.parse(shared.barkUpdatedAt || '') || 0;
+      const localBarkTs = Date.parse(cfg.barkUpdatedAt || '') || 0;
+      const localHasUrl = Boolean(cfg.bark?.url);
+      if (sharedBarkTs > localBarkTs || (!localHasUrl && shared.bark.url)) {
+        const mergedEvents = normalizeBarkEvents(shared.bark, cfg.bark || {});
+        next.bark = {
+          ...(cfg.bark || {}),
+          enabled: typeof shared.bark.enabled === 'boolean' ? shared.bark.enabled : Boolean(cfg.bark?.enabled),
+          url: String(shared.bark.url || '').trim(),
+          events: mergedEvents,
+          notifyOnComplete: mergedEvents.complete,
+          notifyOnApproval: mergedEvents.approval,
+          notifyOnUserInput: mergedEvents.user_input,
+          notifyOnError: mergedEvents.error,
+          sound: String(shared.bark.sound || cfg.bark?.sound || 'bell').trim(),
+        };
+        if (shared.barkUpdatedAt) next.barkUpdatedAt = shared.barkUpdatedAt;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      writeJsonAtomic(CONFIG_FILE, next, 0o600);
+    }
+    return next;
+  } catch {
+    return null;
+  }
+}
 
 function ensureDir(dir, mode = 0o700) {
   if (!fs.existsSync(dir)) {
@@ -85,6 +192,8 @@ export function initConfig(initialPin = null) {
       runningSendPolicy: 'steer',
       useSharedDaemon: true,
       autoStartDaemon: false,
+      peerWorkbenchUrl: '',
+      publicBaseUrl: '',
       quickPhrases: ['继续', '总结当前进度', '运行测试验证', '解释刚才的改动'],
       pinnedWorkspaces: [
         ...(fs.existsSync(docsDir) ? [{ name: 'Documents', path: docsDir }] : []),
@@ -94,6 +203,12 @@ export function initConfig(initialPin = null) {
       bark: {
         enabled: false,
         url: '',
+        events: {
+          complete: true,
+          approval: true,
+          user_input: true,
+          error: true,
+        },
         notifyOnComplete: true,
         notifyOnApproval: true,
         notifyOnUserInput: true,
@@ -126,18 +241,47 @@ export function getConfig() {
 export function saveConfig(patch) {
   const cfg = getConfig();
   const next = { ...cfg };
+  const nowIso = new Date().toISOString();
+  let pinnedTouched = false;
+  let barkTouched = false;
   if (patch && typeof patch === 'object') {
     for (const [key, val] of Object.entries(patch)) {
       if (key === 'bark' && val && typeof val === 'object') {
-        next.bark = { ...(cfg.bark || {}), ...val };
+        const events = normalizeBarkEvents(val, cfg.bark || {});
+        next.bark = {
+          ...(cfg.bark || {}),
+          ...val,
+          events,
+          notifyOnComplete: events.complete,
+          notifyOnApproval: events.approval,
+          notifyOnUserInput: events.user_input,
+          notifyOnError: events.error,
+        };
+        next.barkUpdatedAt = nowIso;
+        barkTouched = true;
       } else if (key === 'uiPrefs' && val && typeof val === 'object') {
         next.uiPrefs = { ...(cfg.uiPrefs || {}), ...val };
+      } else if (key === 'peerWorkbenchUrl' && typeof val === 'string') {
+        next.peerWorkbenchUrl = normalizeOptionalHttpUrl(val);
+      } else if (key === 'publicBaseUrl' && typeof val === 'string') {
+        const norm = normalizeOptionalHttpUrl(val);
+        next.publicBaseUrl = norm === 'disabled' ? '' : norm;
+      } else if (key === 'pinnedWorkspaces' && Array.isArray(val)) {
+        next.pinnedWorkspaces = val;
+        next.pinnedWorkspacesUpdatedAt = nowIso;
+        pinnedTouched = true;
       } else if (val !== undefined) {
         next[key] = val;
       }
     }
   }
   writeJsonAtomic(CONFIG_FILE, next, 0o600);
+  if (pinnedTouched && sharedSyncAdapter && typeof sharedSyncAdapter.writePinned === 'function') {
+    try { sharedSyncAdapter.writePinned(next.pinnedWorkspaces, next.pinnedWorkspacesUpdatedAt); } catch {}
+  }
+  if (barkTouched && sharedSyncAdapter && typeof sharedSyncAdapter.writeBark === 'function') {
+    try { sharedSyncAdapter.writeBark(next.bark, next.barkUpdatedAt); } catch {}
+  }
   return next;
 }
 
@@ -153,6 +297,7 @@ export function setPin(newPin) {
 export function getPublicConfig() {
   const cfg = getConfig();
   const envPort = process.env.CODEX_LAN_PORT ? Number(process.env.CODEX_LAN_PORT) : null;
+  const barkEvents = normalizeBarkEvents(cfg.bark);
   return {
     port: Number.isFinite(envPort) && envPort > 0 ? envPort : (cfg.port || DEFAULT_PORT),
     defaultCwd: cfg.defaultCwd,
@@ -165,6 +310,8 @@ export function getPublicConfig() {
       : 'steer',
     useSharedDaemon: cfg.useSharedDaemon !== false,
     autoStartDaemon: Boolean(cfg.autoStartDaemon),
+    peerWorkbenchUrl: cfg.peerWorkbenchUrl || '',
+    publicBaseUrl: cfg.publicBaseUrl || '',
     pinnedWorkspaces: Array.isArray(cfg.pinnedWorkspaces) ? cfg.pinnedWorkspaces : [],
     recentWorkspaces: Array.isArray(cfg.recentWorkspaces) ? cfg.recentWorkspaces : [],
     quickPhrases: Array.isArray(cfg.quickPhrases) && cfg.quickPhrases.length
@@ -173,10 +320,11 @@ export function getPublicConfig() {
     bark: {
       enabled: Boolean(cfg.bark?.enabled),
       url: cfg.bark?.url || '',
-      notifyOnComplete: cfg.bark?.notifyOnComplete !== false,
-      notifyOnApproval: cfg.bark?.notifyOnApproval !== false,
-      notifyOnUserInput: cfg.bark?.notifyOnUserInput !== false,
-      notifyOnError: cfg.bark?.notifyOnError !== false,
+      events: barkEvents,
+      notifyOnComplete: barkEvents.complete,
+      notifyOnApproval: barkEvents.approval,
+      notifyOnUserInput: barkEvents.user_input,
+      notifyOnError: barkEvents.error,
       sound: cfg.bark?.sound || 'bell',
     },
     customPrompts: Array.isArray(cfg.customPrompts) ? cfg.customPrompts : [],

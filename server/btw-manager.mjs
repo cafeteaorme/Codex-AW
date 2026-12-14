@@ -494,11 +494,9 @@ export class BtwManager extends EventEmitter {
     }
 
     const prompt = formatBtwMergePrompt(selected);
-    const nowIso = new Date().toISOString();
     const mergedSet = new Set(selected.map((e) => e.btwId));
-    store.entries = store.entries.map((e) => (
-      mergedSet.has(e.btwId) ? { ...e, mergedAt: nowIso } : e
-    ));
+    // Auto-clear merged entries while keeping unmerged and actively running entries intact
+    store.entries = store.entries.filter((e) => e && (!mergedSet.has(e.btwId) || e.status === 'running'));
     saveBtwStore(mid, store);
 
     this._emitEvent({
@@ -506,6 +504,7 @@ export class BtwManager extends EventEmitter {
       mainThreadId: mid,
       threadId: mid,
       entries: store.entries,
+      clearedIds: [...mergedSet],
     });
 
     return {
