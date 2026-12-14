@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+NON_INTERACTIVE=0
+SKIP_START=0
+CUSTOM_PORT="${CODEX_LAN_PORT:-}"
+
+usage() {
+  cat <<'EOF'
+用法: ./scripts/install.sh [选项]
+
+选项:
+  -y, --yes, --non-interactive  无人值守模式（不阻塞等待交互输入，适合 AI Agent 或脚本部署）
+  --port <PORT>                 指定初始监听端口（默认 8788，也可通过 CODEX_LAN_PORT 指定）
+  --skip-start                  仅完成初始化配置，不立即启动后台常驻服务
+  -h, --help                    显示帮助
+
+常用环境变量:
+  CODEX_LAN_INIT_PIN="123456"   首次初始化访问口令（4-64 位；未指定则自动生成 6 位随机口令并打印）
+  CODEX_LAN_PORT=8788           指定监听端口（默认 8788）
+  CODEX_LAN_CONFIG_DIR=...      自定义配置目录（默认 ~/.config/codex-lan）
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -y|--yes|--non-interactive)
+      NON_INTERACTIVE=1
+      shift
+      ;;
+    --port)
+      CUSTOM_PORT="${2:-}"
+      shift 2
+      ;;
+    --skip-start)
+      SKIP_START=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Auto-enable non-interactive mode when stdin is not a TTY (e.g. AI Agent / CI)
+if [[ ! -t 0 ]]; then
+  NON_INTERACTIVE=1
+fi
+
+echo "=== Codex Web 一键安装向导 ==="
+
+# 1. Check Node.js >= 22.5.0 (required for built-in node:sqlite)
+if ! command -v node >/dev/null 2>&1; then
+  echo "错误：未检测到 Node.js，请先安装 Node.js >= 22.5.0（推荐 Node 22 LTS 或 Node 24）" >&2
+  echo "  macOS: brew install node" >&2
+  echo "  官方下载: https://nodejs.org/" >&2
+  exit 1
+fi
+
+NODE_VER="$(node -v)"
+if ! node -e '
+  const [maj, min] = process.versions.node.split(".").map(Number);
+  if (maj < 22 || (maj === 22 && min < 5)) process.exit(1);
+  require("node:sqlite");
+' >/dev/null 2>&1; then
+  echo "错误：当前 Node.js 版本为 ${NODE_VER}，低于最低要求 >= 22.5.0 或缺少内置 node:sqlite 模块。" >&2
+  echo "请升级 Node.js 后重试：" >&2
+  echo "  macOS (Homebrew): brew install node@22 或 brew upgrade node" >&2
+  echo "  nvm:              nvm install 22 && nvm use 22" >&2
+  echo "  官方下载:         https://nodejs.org/" >&2
+  exit 1
+fi
+echo "✓ 检测到 Node.js: ${NODE_VER}（满足 >= 22.5.0 且支持 node:sqlite）"
+
+# 2. Check codex CLI & codex app-server
+CODEX_BIN_FOUND=""
+if [[ -n "${CODEX_BIN:-}" && -x "${CODEX_BIN}" ]]; then
+  CODEX_BIN_FOUND="$CODEX_BIN"
+elif command -v codex >/dev/null 2>&1; then
+  CODEX_BIN_FOUND="$(command -v codex)"
+else
+  for candidate in /opt/homebrew/bin/codex /usr/local/bin/codex "$HOME/.local/bin/codex"; do
+    if [[ -x "$candidate" ]]; then
+      CODEX_BIN_FOUND="$candidate"
+      break
+    fi
+  done
+fi
+
+if [[ -n "$CODEX_BIN_FOUND" ]]; then
+  CODEX_VER="$("$CODEX_BIN_FOUND" --version 2>/dev/null | head -n 1 || echo unknown)"
+  echo "✓ 检测到 codex CLI: ${CODEX_BIN_FOUND} (${CODEX_VER})"
+  if "$CODEX_BIN_FOUND" app-server --help >/dev/null 2>&1; then
+    echo "✓ 检测到 codex app-server 协议支持"
+  else
+    echo "警告：当前 codex CLI 不支持 app-server 子命令，请升级至最新 Codex CLI 后使用。" >&2
+  fi
+else
+  echo "提示：未在 PATH 检测到 codex CLI。请先安装并登录 OpenAI Codex CLI（https://developers.openai.com/codex）。"
+fi
+
+# 3. Link ~/bin/codex-lan (and /usr/local/bin/codex-lan if writable and non-conflicting)
+chmod +x "${PROJECT_DIR}/scripts/codex-lan" "${PROJECT_DIR}/scripts/install.sh"
+mkdir -p "$HOME/bin"
+ln -sf "${PROJECT_DIR}/scripts/codex-lan" "$HOME/bin/codex-lan"
+CLI_BIN="$HOME/bin/codex-lan"
+echo "✓ 已创建命令链接: ~/bin/codex-lan"
+
+if [[ -d "/usr/local/bin" && -w "/usr/local/bin" ]]; then
+  if [[ ! -e "/usr/local/bin/codex-lan" || -L "/usr/local/bin/codex-lan" ]]; then
+    ln -sf "${PROJECT_DIR}/scripts/codex-lan" "/usr/local/bin/codex-lan" 2>/dev/null && \
+      echo "✓ 同步创建全局链接: /usr/local/bin/codex-lan" || true
+  fi
+fi
+
+if [[ ":$PATH:" != *":$HOME/bin:"* && ! -L "/usr/local/bin/codex-lan" ]]; then
+  echo "  提示：建议将 export PATH=\"\$HOME/bin:\$PATH\" 加入 ~/.zshrc 或 ~/.bashrc 后全局运行 codex-lan"
+fi
+
+# 4. Initialize config & access PIN if not configured yet
+CONFIG_DIR="${CODEX_LAN_CONFIG_DIR:-$HOME/.config/codex-lan}"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+EFFECTIVE_PORT="${CUSTOM_PORT:-8788}"
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  init_pin="${CODEX_LAN_INIT_PIN:-}"
+  if [[ -z "$init_pin" && "$NON_INTERACTIVE" == "0" ]]; then
+    echo ""
+    read -r -s -p "请设置初始访问口令（4-64位，直接回车则自动生成 6 位随机口令）: " init_pin
+    echo ""
+  fi
+
+  if [[ -n "$init_pin" ]]; then
+    CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_INIT_PIN="$init_pin" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
+      node --input-type=module -e "
+        import { initConfig, setPin } from '${PROJECT_DIR}/server/config.mjs';
+        initConfig(process.env.CODEX_LAN_INIT_PIN);
+        setPin(process.env.CODEX_LAN_INIT_PIN);
+        console.log('✓ 初始访问口令已设置（scrypt 加盐哈希存储于 ' + process.env.CODEX_LAN_CONFIG_DIR + '/config.json）');
+      "
+  else
+    CODEX_LAN_PORT="$EFFECTIVE_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" \
+      node --input-type=module -e "
+        import { initConfig } from '${PROJECT_DIR}/server/config.mjs';
+        initConfig();
+      "
+  fi
+else
+  echo "✓ 检测到已有配置文件: ${CONFIG_FILE}（保留现有口令与设置）"
+  if [[ -n "$CUSTOM_PORT" ]]; then
+    CODEX_LAN_PORT="$CUSTOM_PORT" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" node --input-type=module -e "
+      import { saveConfig } from '${PROJECT_DIR}/server/config.mjs';
+      saveConfig({ port: Number(process.env.CODEX_LAN_PORT) });
+      console.log('✓ 已更新监听端口为: ' + process.env.CODEX_LAN_PORT);
+    "
+  else
+    EFFECTIVE_PORT="$(node -e '
+      const fs = require("fs");
+      try { console.log(JSON.parse(fs.readFileSync(process.argv[1], "utf8")).port || 8788); }
+      catch { console.log(8788); }
+    ' "$CONFIG_FILE")"
+  fi
+fi
+
+# 5. Start service (macOS LaunchAgent / Linux systemd --user) & verify /api/health
+echo ""
+if [[ "$SKIP_START" == "1" ]]; then
+  echo "✓ 初始化已完成（已按 --skip-start 跳过自动启动）。"
+  echo "  稍后可执行：codex-lan start（macOS）或 codex-lan install-systemd（Linux）"
+  exit 0
+fi
+
+OS_NAME="$(uname -s)"
+if [[ "$OS_NAME" == "Darwin" ]]; then
+  CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" "$CLI_BIN" start
+elif [[ "$OS_NAME" == "Linux" ]]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+    CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" CODEX_LAN_PORT="$EFFECTIVE_PORT" "$CLI_BIN" install-systemd
+  else
+    echo "安装完成！当前 Linux 环境未启用 systemd --user，可直接运行以下命令启动服务："
+    echo "  node ${PROJECT_DIR}/server/index.mjs"
+    echo "或使用后台运行：nohup node ${PROJECT_DIR}/server/index.mjs > ${CONFIG_DIR}/logs/stdout.log 2>&1 &"
+    exit 0
+  fi
+else
+  echo "安装完成！运行以下命令启动服务："
+  echo "  node ${PROJECT_DIR}/server/index.mjs"
+  exit 0
+fi
+
+# Verify /api/health
+if health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${EFFECTIVE_PORT}/api/health" 2>/dev/null)"; then
+  echo "✓ 服务健康验收通过: ${health_json}"
+else
+  echo "警告：服务启动后 /api/health 暂未返回 200，请运行 codex-lan doctor 或 codex-lan logs 排查。" >&2
+  exit 1
+fi

@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real script directory even when invoked via symlink (e.g. ~/bin/codex-lan)
+resolve_script_dir() {
+  local src="${BASH_SOURCE[0]}"
+  while [[ -L "$src" ]]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(resolve_script_dir)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PLIST_LABEL="local.codex-web"
+PLIST_PATH="$HOME/Library/LaunchAgents/${PLIST_LABEL}.plist"
+SYSTEMD_UNIT_NAME="codex-lan.service"
+SYSTEMD_UNIT_PATH="$HOME/.config/systemd/user/${SYSTEMD_UNIT_NAME}"
+CONFIG_DIR="${CODEX_LAN_CONFIG_DIR:-$HOME/.config/codex-lan}"
+LOG_DIR="${CONFIG_DIR}/logs"
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+NODE_BIN="$(command -v node || echo /opt/homebrew/bin/node)"
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+DAEMON_SOCK="${CODEX_APP_SERVER_SOCK:-${CODEX_HOME_DIR}/app-server-control/app-server-control.sock}"
+
+mkdir -p "$LOG_DIR"
+
+find_codex_bin() {
+  if [[ -n "${CODEX_BIN:-}" && -x "${CODEX_BIN}" ]]; then
+    echo "$CODEX_BIN"
+    return 0
+  fi
+  if command -v codex >/dev/null 2>&1; then
+    command -v codex
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/codex /usr/local/bin/codex "$HOME/.local/bin/codex" "$HOME/.npm-global/bin/codex"; do
+    if [[ -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_port() {
+  "$NODE_BIN" -e '
+    const fs = require("fs");
+    try {
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      console.log(process.env.CODEX_LAN_PORT || c.port || 8788);
+    } catch { console.log(process.env.CODEX_LAN_PORT || 8788); }
+  ' "$CONFIG_FILE"
+}
+
+write_plist() {
+  local port
+  port="$(get_port)"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${PLIST_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${NODE_BIN}</string>
+    <string>${PROJECT_DIR}/server/index.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${PROJECT_DIR}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${HOME}/.local/bin:${HOME}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>CODEX_LAN_PORT</key>
+    <string>${port}</string>
+    <key>CODEX_LAN_CONFIG_DIR</key>
+    <string>${CONFIG_DIR}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOG_DIR}/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_DIR}/stderr.log</string>
+</dict>
+</plist>
+EOF
+}
+
+write_systemd_unit() {
+  local port
+  port="$(get_port)"
+  mkdir -p "$(dirname "$SYSTEMD_UNIT_PATH")"
+  cat > "$SYSTEMD_UNIT_PATH" <<EOF
+[Unit]
+Description=Codex Web Workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${PROJECT_DIR}
+Environment=PATH=${HOME}/.local/bin:${HOME}/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CODEX_LAN_PORT=${port}
+Environment=CODEX_LAN_CONFIG_DIR=${CONFIG_DIR}
+ExecStart=${NODE_BIN} ${PROJECT_DIR}/server/index.mjs
+Restart=always
+RestartSec=3
+StandardOutput=append:${LOG_DIR}/stdout.log
+StandardError=append:${LOG_DIR}/stderr.log
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+print_urls_and_qr() {
+  local port
+  port="$(get_port)"
+  "$NODE_BIN" --input-type=module -e "
+    import { getNetworkAddresses } from '${PROJECT_DIR}/server/config.mjs';
+    const addrs = getNetworkAddresses(${port});
+    console.log('=== 访问地址 ===');
+    console.log('本机访问   : ' + addrs.localhost);
+    for (const l of addrs.lan) console.log('局域网 Wi-Fi (' + l.iface + '): ' + l.url);
+    for (const t of addrs.tailscale) console.log('Tailscale    (' + t.iface + '): ' + t.url);
+    const primary = (addrs.lan[0] || addrs.tailscale[0])?.url || addrs.localhost;
+    console.log('');
+    console.log('PRIMARY_URL=' + primary);
+  " | while IFS= read -r line; do
+    if [[ "$line" == PRIMARY_URL=* ]]; then
+      local url="${line#PRIMARY_URL=}"
+      if command -v qrencode >/dev/null 2>&1; then
+        echo "扫码直连 ($url)："
+        qrencode -t ANSIUTF8 "$url"
+      elif python3 -c "import qrcode" >/dev/null 2>&1; then
+        echo "扫码直连 ($url)："
+        python3 -c "import qrcode; qr = qrcode.QRCode(border=1); qr.add_data('$url'); qr.print_ascii(invert=True)"
+      else
+        echo "在 iPhone / iPad Safari 输入上方地址，点「分享 → 添加到主屏幕」即可获独立 PWA App。"
+      fi
+    else
+      echo "$line"
+    fi
+  done
+}
+
+wait_for_health() {
+  local port="$1"
+  local attempts=12
+  for ((i = 1; i <= attempts; i++)); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+run_daemon() {
+  local sub="${1:-status}"
+  local codex_bin
+  if ! codex_bin="$(find_codex_bin)"; then
+    echo "错误：未检测到 codex CLI，请先安装 OpenAI Codex CLI" >&2
+    exit 1
+  fi
+
+  case "$sub" in
+    status|check)
+      echo "=== Codex app-server 共享 Daemon 状态 ==="
+      if [[ -S "$DAEMON_SOCK" ]]; then
+        echo "✓ 控制 Socket 存在: ${DAEMON_SOCK}"
+      else
+        echo "○ 控制 Socket 未就绪: ${DAEMON_SOCK}"
+      fi
+      if ver_out="$("$codex_bin" app-server daemon version 2>/dev/null)"; then
+        echo "● 共享 Daemon 运行中: ${ver_out}"
+        return 0
+      else
+        echo "○ 共享 Daemon 未运行（codex-lan 将自动回退独立 stdio 托管模式；如需共享实时同步，请执行: codex-lan daemon start）"
+        return 1
+      fi
+      ;;
+    start)
+      echo "正在启动共享 codex app-server daemon..."
+      "$codex_bin" app-server daemon start
+      if ver_out="$("$codex_bin" app-server daemon version 2>/dev/null)"; then
+        echo "✓ 共享 Daemon 已启动: ${ver_out}"
+      else
+        echo "✓ 已触发启动命令，请稍后运行 codex-lan daemon status 复核"
+      fi
+      ;;
+    stop)
+      echo "正在停止共享 codex app-server daemon..."
+      "$codex_bin" app-server daemon stop
+      echo "✓ 共享 Daemon 已停止"
+      ;;
+    restart)
+      echo "正在重启共享 codex app-server daemon..."
+      "$codex_bin" app-server daemon restart
+      if ver_out="$("$codex_bin" app-server daemon version 2>/dev/null)"; then
+        echo "✓ 共享 Daemon 已重启: ${ver_out}"
+      fi
+      ;;
+    version)
+      "$codex_bin" app-server daemon version
+      ;;
+    *)
+      echo "用法: codex-lan daemon {status|start|stop|restart|version}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+run_doctor() {
+  local port
+  port="$(get_port)"
+  local ok=1
+  echo "=== Codex Web 环境与服务诊断 (doctor) ==="
+
+  # 1. Node.js >= 22.5 + node:sqlite
+  if "$NODE_BIN" -e '
+    const [maj, min] = process.versions.node.split(".").map(Number);
+    if (maj < 22 || (maj === 22 && min < 5)) process.exit(1);
+    require("node:sqlite");
+  ' >/dev/null 2>&1; then
+    echo "✓ Node.js: $("$NODE_BIN" -v)（内置 node:sqlite 可用）"
+  else
+    echo "✗ Node.js: 需 >= 22.5.0 且内置 node:sqlite（当前: $("$NODE_BIN" -v 2>/dev/null || echo 未安装)）"
+    ok=0
+  fi
+
+  # 2. codex CLI & version
+  local codex_bin=""
+  if codex_bin="$(find_codex_bin)"; then
+    local codex_ver
+    codex_ver="$("$codex_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    echo "✓ codex CLI: ${codex_bin} (${codex_ver})"
+
+    # 3. codex app-server availability
+    if "$codex_bin" app-server --help >/dev/null 2>&1; then
+      echo "✓ codex app-server: 可用"
+    else
+      echo "✗ codex app-server: 当前 codex 版本不支持 app-server 子命令，请升级 codex CLI"
+      ok=0
+    fi
+
+    # 4. Shared daemon socket status (optional: stdio fallback works when offline)
+    if ver_out="$("$codex_bin" app-server daemon version 2>/dev/null)"; then
+      echo "✓ 共享 app-server daemon: 运行中 (${ver_out})"
+    elif [[ -S "$DAEMON_SOCK" ]]; then
+      echo "! 共享 app-server daemon: Socket 存在但响应异常 (${DAEMON_SOCK})，将回退独立 stdio 托管"
+    else
+      echo "! 共享 app-server daemon: 未启动（将自动回退独立 stdio 托管；可选执行 codex-lan daemon start 开启多端共享）"
+    fi
+  else
+    echo "✗ codex CLI: 未检测到（请安装并登录 OpenAI Codex CLI）"
+    ok=0
+  fi
+
+  # 5. Config validity
+  if [[ -f "$CONFIG_FILE" ]]; then
+    if "$NODE_BIN" -e '
+      const fs = require("fs");
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      if (!c || typeof c !== "object" || !c.pinHash || !c.pinSalt) process.exit(1);
+    ' "$CONFIG_FILE" >/dev/null 2>&1; then
+      echo "✓ 配置文件: ${CONFIG_FILE}（合法 JSON，port=${port}）"
+    else
+      echo "✗ 配置文件格式异常或缺少口令哈希: ${CONFIG_FILE}"
+      ok=0
+    fi
+  else
+    echo "✗ 配置文件缺失: ${CONFIG_FILE}（请运行 ./scripts/install.sh）"
+    ok=0
+  fi
+
+  # 6. Live health check
+  if health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
+    echo "✓ 健康检查: http://127.0.0.1:${port}/api/health -> ${health_json}"
+  else
+    echo "✗ 健康检查失败: http://127.0.0.1:${port}/api/health 无响应（请执行 codex-lan start）"
+    ok=0
+  fi
+
+  print_urls_and_qr
+  [[ "$ok" == "1" ]]
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  install-daemon|start)
+    port="$(get_port)"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      write_plist
+      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+      sleep 0.5
+      launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+      if wait_for_health "$port"; then
+        echo "✓ 常驻服务已启动（macOS launchd: ${PLIST_LABEL}）"
+      else
+        echo "! 已注册 launchd 服务，但 /api/health 暂未就绪，请检查 codex-lan logs" >&2
+      fi
+      print_urls_and_qr
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+      write_systemd_unit
+      systemctl --user daemon-reload
+      systemctl --user enable --now "$SYSTEMD_UNIT_NAME"
+      if wait_for_health "$port"; then
+        echo "✓ 常驻服务已启动（Linux systemd --user）"
+      else
+        echo "! 已启动 systemd 服务，但 /api/health 暂未就绪，请检查 codex-lan logs" >&2
+      fi
+      print_urls_and_qr
+    else
+      echo "当前环境不支持自动守护进程，请直接运行: node ${PROJECT_DIR}/server/index.mjs"
+      exit 0
+    fi
+    ;;
+  install-systemd)
+    if [[ "$(uname -s)" != "Linux" ]]; then
+      echo "仅 Linux 支持 install-systemd，macOS 请使用 codex-lan start" >&2
+      exit 1
+    fi
+    port="$(get_port)"
+    write_systemd_unit
+    systemctl --user daemon-reload
+    systemctl --user enable --now "$SYSTEMD_UNIT_NAME"
+    wait_for_health "$port" || true
+    echo "✓ 已安装并启动 Linux systemd --user 服务: ${SYSTEMD_UNIT_PATH}"
+    echo "  提示：如需注销 SSH 后继续常驻，请运行: loginctl enable-linger \"\$USER\""
+    print_urls_and_qr
+    ;;
+  stop)
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user stop "$SYSTEMD_UNIT_NAME" >/dev/null 2>&1 || true
+    fi
+    echo "✓ 服务已停止"
+    ;;
+  restart)
+    port="$(get_port)"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      write_plist
+      if launchctl print "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/$(id -u)/${PLIST_LABEL}"
+      else
+        launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH"
+      fi
+      wait_for_health "$port" || true
+      echo "✓ 服务已重启"
+      print_urls_and_qr
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+      write_systemd_unit
+      systemctl --user daemon-reload
+      systemctl --user restart "$SYSTEMD_UNIT_NAME"
+      wait_for_health "$port" || true
+      echo "✓ 服务已重启"
+      print_urls_and_qr
+    else
+      echo "请手动重启: node ${PROJECT_DIR}/server/index.mjs"
+    fi
+    ;;
+  uninstall-daemon)
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      launchctl bootout "gui/$(id -u)/${PLIST_LABEL}" >/dev/null 2>&1 || true
+      rm -f "$PLIST_PATH"
+    elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user disable --now "$SYSTEMD_UNIT_NAME" >/dev/null 2>&1 || true
+      rm -f "$SYSTEMD_UNIT_PATH"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    echo "✓ 已卸载开机自启守护进程"
+    ;;
+  status)
+    port="$(get_port)"
+    if curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" >/dev/null 2>&1; then
+      echo "● 运行中 (http://127.0.0.1:${port}/)"
+      curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health"
+      echo ""
+      print_urls_and_qr
+    else
+      echo "○ 未运行（执行 codex-lan start 启动）"
+      exit 1
+    fi
+    ;;
+  doctor)
+    run_doctor
+    ;;
+  daemon)
+    run_daemon "${2:-status}"
+    ;;
+  qr)
+    print_urls_and_qr
+    ;;
+  logs)
+    touch "${LOG_DIR}/stdout.log" "${LOG_DIR}/stderr.log"
+    tail -n 60 -f "${LOG_DIR}/stdout.log" "${LOG_DIR}/stderr.log"
+    ;;
+  reset-pin)
+    if [[ -n "${CODEX_LAN_NEW_PIN:-}" ]]; then
+      new_pin="$CODEX_LAN_NEW_PIN"
+    else
+      read -r -s -p "请输入新的访问口令 (4-64位): " new_pin
+      echo ""
+      read -r -s -p "请再次确认新口令: " confirm_pin
+      echo ""
+      if [[ "$new_pin" != "$confirm_pin" ]]; then
+        echo "两次输入不一致，已取消" >&2
+        exit 1
+      fi
+    fi
+    NEW_PIN="$new_pin" CODEX_LAN_CONFIG_DIR="$CONFIG_DIR" "$NODE_BIN" --input-type=module -e "
+      import { setPin } from '${PROJECT_DIR}/server/config.mjs';
+      setPin(process.env.NEW_PIN);
+      console.log('✓ 访问口令已更新（已加盐哈希存储）');
+    "
+    ;;
+  *)
+    echo "用法: codex-lan {start|stop|restart|status|doctor|daemon|qr|logs|reset-pin|install-daemon|install-systemd|uninstall-daemon}"
+    exit 1
+    ;;
+esac

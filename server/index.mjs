@@ -1,0 +1,2000 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+import {
+  SEARCH_DB_FILE,
+  UPLOADS_DIR,
+  initConfig,
+  getConfig,
+  saveConfig,
+  getPublicConfig,
+  setPin,
+  verifyLogin,
+  validateSessionToken,
+  listActiveDevices,
+  revokeSession,
+  revokeAllOtherSessions,
+  getNetworkAddresses,
+  recordRecentWorkspace,
+  addPinnedWorkspace,
+  removePinnedWorkspace,
+  loadAnnotationsCache,
+  getAnnotation,
+  upsertAnnotation,
+  deleteAnnotation,
+  loadBtwThreadIds,
+  isBtwThreadId,
+} from './config.mjs';
+import { codexBridge } from './codex-bridge.mjs';
+import {
+  getMimeType,
+  listDirectory,
+  readFilePreview,
+  saveUpload,
+  resolveUploadPath,
+} from './workspace.mjs';
+import { testBark } from './notify.mjs';
+import {
+  getWorkbenchState,
+  saveSharedWorkbenchConfig,
+  addPromptTemplate,
+  deletePromptTemplate,
+} from './workbench-bridge.mjs';
+import { SearchIndex, extractThreadSearchText } from './search-index.mjs';
+import { BtwManager } from './btw-manager.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+const COOKIE_NAME = 'codexlan_sid';
+
+const cfgInit = initConfig();
+const PORT = Number(process.env.CODEX_LAN_PORT || cfgInit.port || 8788);
+const HOST = process.env.CODEX_LAN_HOST || cfgInit.host || '0.0.0.0';
+
+const PKG_JSON = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+  } catch {
+    return { version: '1.0.0' };
+  }
+})();
+const APP_VERSION = String(PKG_JSON.version || '1.0.0');
+const CHANGELOG_PATH = path.join(ROOT_DIR, 'CHANGELOG.md');
+let changelogCache = { mtimeMs: 0, payload: null };
+
+function computeServerBuildHash() {
+  const h = crypto.createHash('sha256');
+  h.update(APP_VERSION);
+  const files = [
+    'index.html',
+    'sw.js',
+    'manifest.webmanifest',
+    'css/app.css',
+    'css/spire-update-guard.css',
+    'js/app.js',
+    'js/codex-render.js',
+    'js/markdown.js',
+    'js/icons.js',
+    'js/pokespire-ui.js',
+    'js/sfx.js',
+    'js/spire-update-guard.js',
+  ];
+  for (const rel of files) {
+    const fp = path.join(PUBLIC_DIR, rel);
+    try {
+      if (fs.existsSync(fp)) h.update(fs.readFileSync(fp));
+    } catch {}
+  }
+  return h.digest('hex').slice(0, 8);
+}
+const SERVER_BUILD_HASH = computeServerBuildHash();
+
+const searchIndex = new SearchIndex(SEARCH_DB_FILE);
+const btwManager = new BtwManager(codexBridge);
+
+// Per-thread queued turns (when a turn is already running and mode === 'queue')
+// threadId -> Array<{ queueId, text, input, model, effort, sandbox, approvalPolicy, cwd, createdAt }>
+const threadQueues = new Map();
+const sseClients = new Set();
+
+function broadcastSse(payload) {
+  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(data);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}
+
+// Keep mobile Safari & Tailscale proxies alive
+const heartbeatTimer = setInterval(() => {
+  for (const res of sseClients) {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+}, 20_000);
+if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+// --- Timestamp & Thread Normalization Helpers ---
+
+function toMs(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val > 0 && val < 1e11 ? Math.round(val * 1000) : Math.round(val);
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) return n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function toIso(val) {
+  const ms = toMs(val);
+  return ms > 0 ? new Date(ms).toISOString() : '';
+}
+
+function deriveThreadStatus(rawStatus, liveState, pendingCount) {
+  if (pendingCount > 0) return 'awaiting_approval';
+  if (liveState?.activeTurnId || liveState?.status === 'active') return 'running';
+  const rawType = typeof rawStatus === 'string' ? rawStatus : rawStatus?.type;
+  if (rawType === 'active') return 'running';
+  if (rawType === 'systemError' || liveState?.status === 'systemError') return 'error';
+  return 'idle';
+}
+
+function deriveThreadTitle(rawThread, ann) {
+  if (ann?.titleManual && ann.title) return ann.title;
+  const nativeName = String(rawThread?.name || '').trim();
+  if (nativeName) return nativeName;
+  if (ann?.title) return ann.title;
+  const preview = String(rawThread?.preview || '').replace(/\s+/g, ' ').trim();
+  if (preview) return preview.length > 64 ? `${preview.slice(0, 64)}…` : preview;
+  return '新对话';
+}
+
+function projectNameFromCwd(cwd) {
+  if (!cwd) return '未指定工作区';
+  const trimmed = String(cwd).replace(/[\\/]+$/, '');
+  return path.basename(trimmed) || trimmed;
+}
+
+function normalizeThreadSummary(rawThread, annMap = null) {
+  const id = String(rawThread?.id || '');
+  const ann = annMap ? (annMap[id] || {}) : (getAnnotation(id) || {});
+  const live = codexBridge.getThreadLiveState(id);
+  const pending = live.pendingApprovals || [];
+  const queued = threadQueues.get(id) || [];
+
+  const createdAt = toIso(rawThread?.createdAt);
+  const rawUpdatedMs = Math.max(
+    toMs(rawThread?.recencyAt),
+    toMs(rawThread?.updatedAt),
+    toMs(live?.updatedAt),
+    toMs(rawThread?.createdAt),
+  );
+  const lastActivityAt = rawUpdatedMs ? new Date(rawUpdatedMs).toISOString() : '';
+  const cwd = String(rawThread?.cwd || '');
+  const title = deriveThreadTitle(rawThread, ann);
+  const status = deriveThreadStatus(rawThread?.status, live, pending.length);
+
+  return {
+    id,
+    title,
+    name: rawThread?.name || '',
+    preview: String(rawThread?.preview || ''),
+    cwd,
+    projectName: projectNameFromCwd(cwd),
+    model: ann.model || rawThread?.model || '',
+    reasoningEffort: ann.effort || rawThread?.reasoningEffort || '',
+    effort: ann.effort || rawThread?.reasoningEffort || '',
+    sandbox: ann.sandbox || '',
+    approvalPolicy: ann.approvalPolicy || '',
+    status,
+    rawStatus: rawThread?.status || null,
+    activeTurnId: live.activeTurnId || null,
+    pinned: Boolean(ann.pinned),
+    starred: Boolean(ann.starred),
+    archived: typeof ann.archived === 'boolean' ? ann.archived : Boolean(rawThread?.archived),
+    createdAt,
+    updatedAt: toIso(rawThread?.updatedAt) || lastActivityAt,
+    lastActivityAt,
+    lastActivityMs: rawUpdatedMs,
+    tokenUsage: live.tokenUsage || null,
+    hasPendingApproval: pending.length > 0,
+    pendingApprovalCount: pending.length,
+    queuedCount: queued.length,
+    forkedFromId: rawThread?.forkedFromId || null,
+    gitInfo: rawThread?.gitInfo || null,
+    source: rawThread?.source || rawThread?.threadSource || null,
+  };
+}
+
+function flattenTurnsToItems(turns = [], liveState = null) {
+  const items = [];
+  const seenIds = new Set();
+
+  for (const turn of (Array.isArray(turns) ? turns : [])) {
+    const turnId = turn?.id || null;
+    const turnStatus = turn?.status || 'completed';
+    const turnItems = Array.isArray(turn?.items) ? turn.items : [];
+    for (const item of turnItems) {
+      if (!item) continue;
+      if (item.id) seenIds.add(item.id);
+      items.push({
+        ...item,
+        turnId,
+        turnStatus,
+      });
+    }
+  }
+
+  // Merge in-flight streaming items that aren't in persisted turns yet (or update active items)
+  if (liveState?.streamingItems) {
+    for (const sItem of Object.values(liveState.streamingItems)) {
+      if (!sItem || !sItem.id) continue;
+      const idx = items.findIndex((x) => x.id === sItem.id);
+      const mergedObj = {
+        ...(sItem.raw || {}),
+        id: sItem.id,
+        type: sItem.type || sItem.raw?.type || 'agentMessage',
+        status: sItem.status || 'inProgress',
+        turnId: liveState.activeTurnId || null,
+        text: sItem.text || sItem.raw?.text || '',
+        reasoningSummary: sItem.reasoningSummary || '',
+        reasoningText: sItem.reasoningText || '',
+        aggregatedOutput: sItem.commandOutput || sItem.raw?.aggregatedOutput || '',
+        fileOutput: sItem.fileOutput || '',
+        patch: sItem.patch || '',
+      };
+      if (idx >= 0) {
+        items[idx] = { ...items[idx], ...mergedObj };
+      } else if (!seenIds.has(sItem.id)) {
+        items.push(mergedObj);
+      }
+    }
+  }
+
+  return items;
+}
+
+function normalizeFullThread(rawThread) {
+  const summary = normalizeThreadSummary(rawThread);
+  const live = codexBridge.getThreadLiveState(summary.id);
+  const turns = Array.isArray(rawThread?.turns) ? rawThread.turns : [];
+  const items = flattenTurnsToItems(turns, live);
+  const queuedTurns = (threadQueues.get(summary.id) || []).map((q) => ({
+    queueId: q.queueId,
+    text: q.text,
+    createdAt: q.createdAt,
+  }));
+
+  return {
+    ...summary,
+    turns,
+    items,
+    diff: live.latestDiff?.diff || '',
+    latestDiff: live.latestDiff || null,
+    plan: live.plan || null,
+    tokenUsage: live.tokenUsage || null,
+    pendingApprovals: live.pendingApprovals || [],
+    queuedTurns,
+    streamingItems: live.streamingItems || {},
+  };
+}
+
+function groupThreadsByCwd(threads = []) {
+  const map = new Map();
+  for (const t of threads) {
+    const key = t.cwd || '__none__';
+    let grp = map.get(key);
+    if (!grp) {
+      grp = {
+        cwd: t.cwd || '',
+        projectName: t.projectName || '未指定工作区',
+        latestActivityMs: 0,
+        lastActivityAt: '',
+        hasPinned: false,
+        hasRunning: false,
+        threads: [],
+      };
+      map.set(key, grp);
+    }
+    grp.threads.push(t);
+    if (t.pinned) grp.hasPinned = true;
+    if (t.status === 'running' || t.status === 'awaiting_approval') grp.hasRunning = true;
+    if ((t.lastActivityMs || 0) > grp.latestActivityMs) {
+      grp.latestActivityMs = t.lastActivityMs || 0;
+      grp.lastActivityAt = t.lastActivityAt || '';
+    }
+  }
+
+  const groups = [...map.values()];
+  for (const g of groups) {
+    g.threads.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (b.lastActivityMs || 0) - (a.lastActivityMs || 0);
+    });
+  }
+  groups.sort((a, b) => {
+    if (a.hasRunning !== b.hasRunning) return a.hasRunning ? -1 : 1;
+    if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+    return (b.latestActivityMs || 0) - (a.latestActivityMs || 0);
+  });
+  return groups;
+}
+
+// --- Turn Dispatch & Queue Execution ---
+
+function buildCodexTurnInput(body = {}) {
+  if (Array.isArray(body.input) && body.input.length > 0) {
+    return body.input;
+  }
+  const input = [];
+  const textParts = [];
+  const rawText = String(body.text || '').trim();
+  if (rawText) textParts.push(rawText);
+
+  const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+  for (const att of attachments) {
+    if (!att || typeof att !== 'object') continue;
+    if (att.kind === 'image' && att.savedPath && fs.existsSync(att.savedPath)) {
+      input.push({ type: 'localImage', path: att.savedPath });
+    } else if (att.savedPath) {
+      const preview = typeof att.textPreview === 'string' && att.textPreview.trim()
+        ? `\n\`\`\`\n${att.textPreview.slice(0, 4000)}\n\`\`\``
+        : '';
+      textParts.push(`[附件: ${att.name || path.basename(att.savedPath)} | 路径: ${att.savedPath}]${preview}`);
+    }
+  }
+
+  const finalText = textParts.join('\n\n').trim();
+  if (finalText) {
+    input.unshift({ type: 'text', text: finalText });
+  }
+  return input;
+}
+
+async function startTurnWithAutoResume(threadId, params) {
+  try {
+    return await codexBridge.startTurn(threadId, params);
+  } catch (err) {
+    const msg = String(err?.message || '').toLowerCase();
+    const looksUnloaded = msg.includes('not loaded') || msg.includes('not found') || msg.includes('unknown thread') || msg.includes('no active thread');
+    if (!looksUnloaded) throw err;
+    await codexBridge.resumeThread(threadId, {
+      cwd: params.cwd,
+      model: params.model,
+      sandbox: params.sandbox,
+      approvalPolicy: params.approvalPolicy,
+    });
+    return codexBridge.startTurn(threadId, params);
+  }
+}
+
+async function dispatchTurnForThread(threadId, body = {}) {
+  const input = buildCodexTurnInput(body);
+  if (input.length === 0) {
+    throw new Error('发送内容不能为空');
+  }
+
+  const cfg = getConfig();
+  const ann = getAnnotation(threadId) || {};
+  const live = codexBridge.getThreadLiveState(threadId);
+  const isBusy = Boolean(live.activeTurnId || live.status === 'active');
+
+  const turnOpts = {
+    input,
+    cwd: body.cwd || undefined,
+    model: body.model || ann.model || cfg.defaultModel || undefined,
+    effort: body.effort || body.reasoningEffort || ann.effort || cfg.defaultEffort || undefined,
+    sandbox: body.sandbox || ann.sandbox || cfg.defaultSandbox || undefined,
+    approvalPolicy: body.approvalPolicy || ann.approvalPolicy || cfg.defaultApprovalPolicy || undefined,
+  };
+
+  if (turnOpts.cwd) recordRecentWorkspace(turnOpts.cwd);
+
+  const requestedMode = String(body.mode || (body.interrupt ? 'interrupt' : '') || '').trim().toLowerCase();
+
+  if (!isBusy) {
+    const res = await startTurnWithAutoResume(threadId, turnOpts);
+    return {
+      ok: true,
+      action: 'started',
+      turn: res?.turn || null,
+      queuedCount: (threadQueues.get(threadId) || []).length,
+    };
+  }
+
+  const effectiveMode = requestedMode || cfg.runningSendPolicy || 'steer';
+
+  if (effectiveMode === 'steer') {
+    try {
+      const steerRes = await codexBridge.steerTurn(threadId, {
+        expectedTurnId: live.activeTurnId,
+        input,
+      });
+      return {
+        ok: true,
+        action: 'steered',
+        turnId: steerRes?.turnId || live.activeTurnId,
+        queuedCount: (threadQueues.get(threadId) || []).length,
+      };
+    } catch {
+      // Turn may have just finished right as steer arrived -> fallback to startTurn
+      const res = await startTurnWithAutoResume(threadId, turnOpts);
+      return {
+        ok: true,
+        action: 'started',
+        turn: res?.turn || null,
+        queuedCount: (threadQueues.get(threadId) || []).length,
+      };
+    }
+  }
+
+  const queueItem = {
+    queueId: `q_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    text: String(body.text || '').trim() || '[附件消息]',
+    turnOpts,
+    createdAt: new Date().toISOString(),
+  };
+  const queue = threadQueues.get(threadId) || [];
+
+  if (effectiveMode === 'interrupt') {
+    queue.unshift(queueItem);
+    threadQueues.set(threadId, queue);
+    await codexBridge.interruptTurn(threadId).catch(() => {});
+  } else {
+    queue.push(queueItem);
+    threadQueues.set(threadId, queue);
+  }
+
+  const queuedTurns = queue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
+  broadcastSse({
+    type: 'turn_queued',
+    threadId,
+    queueId: queueItem.queueId,
+    queuedCount: queue.length,
+    queuedTurns,
+    ts: Date.now(),
+  });
+
+  return {
+    ok: true,
+    action: 'queued',
+    interrupted: effectiveMode === 'interrupt',
+    queueId: queueItem.queueId,
+    queuedCount: queue.length,
+    queuedTurns,
+  };
+}
+
+async function drainNextQueuedTurn(threadId) {
+  const queue = threadQueues.get(threadId);
+  if (!queue || queue.length === 0) return;
+  const next = queue.shift();
+  if (queue.length === 0) threadQueues.delete(threadId);
+
+  const remaining = (threadQueues.get(threadId) || []).map((q) => ({
+    queueId: q.queueId,
+    text: q.text,
+    createdAt: q.createdAt,
+  }));
+  broadcastSse({
+    type: 'turn_queued',
+    threadId,
+    dequeuedId: next.queueId,
+    queuedCount: remaining.length,
+    queuedTurns: remaining,
+    ts: Date.now(),
+  });
+
+  try {
+    await startTurnWithAutoResume(threadId, next.turnOpts);
+  } catch (err) {
+    broadcastSse({
+      type: 'error',
+      threadId,
+      error: { message: `队列消息发送失败: ${err?.message || err}` },
+      willRetry: false,
+      ts: Date.now(),
+    });
+  }
+}
+
+async function indexThreadByIdAsync(threadId) {
+  if (!threadId || isBtwThreadId(threadId)) return;
+  try {
+    const res = await codexBridge.readThread(threadId, { includeTurns: true });
+    const t = res?.thread;
+    if (!t || !t.id) return;
+    const ann = getAnnotation(t.id) || {};
+    searchIndex.indexThread({
+      threadId: t.id,
+      title: deriveThreadTitle(t, ann),
+      cwd: t.cwd || '',
+      body: extractThreadSearchText(t),
+      updatedAt: Math.max(toMs(t.recencyAt), toMs(t.updatedAt), Date.now()),
+      archived: typeof ann.archived === 'boolean' ? ann.archived : Boolean(t.archived),
+      partial: false,
+    });
+  } catch {
+    // Non-fatal background indexing error
+  }
+}
+
+// --- Bind CodexBridge & BtwManager Events to SSE Hub ---
+
+const BRIDGE_SSE_EVENTS = [
+  'status',
+  'thread_updated',
+  'turn_started',
+  'turn_completed',
+  'item_started',
+  'item_delta',
+  'item_completed',
+  'plan_updated',
+  'diff_updated',
+  'token_usage',
+  'rate_limits',
+  'approval_requested',
+  'approval_resolved',
+  'error',
+];
+
+for (const evName of BRIDGE_SSE_EVENTS) {
+  codexBridge.on(evName, (payload) => {
+    const tid = payload?.threadId || payload?.params?.threadId || null;
+    if (tid && isBtwThreadId(tid)) {
+      return; // Never leak hidden BTW side-thread events into main UI SSE stream
+    }
+    broadcastSse({
+      type: evName,
+      ...(payload && typeof payload === 'object' ? payload : { data: payload }),
+      ts: Date.now(),
+    });
+
+    if (evName === 'turn_completed' && tid) {
+      indexThreadByIdAsync(tid);
+      // Dispatch queued turn if any
+      setTimeout(() => {
+        drainNextQueuedTurn(tid).catch(() => {});
+      }, 150);
+    }
+  });
+}
+
+btwManager.on('event', (ev) => {
+  broadcastSse(ev);
+});
+
+// --- HTTP Utilities, Auth, Security Headers, Multipart & Static Serving ---
+
+function applySecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'same-origin');
+}
+
+function parseCookies(req) {
+  const raw = req.headers.cookie || '';
+  const map = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      try {
+        map[k] = decodeURIComponent(v);
+      } catch {
+        map[k] = v;
+      }
+    }
+  }
+  return map;
+}
+
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function sendJson(res, status, obj, extraHeaders = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readRawBody(req, maxBytes = 24 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('请求体过大（超过 24MB 限制）'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
+  const buf = await readRawBody(req, maxBytes);
+  if (buf.length === 0) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new Error('无效的 JSON 请求体');
+  }
+}
+
+function parseMultipartSingleFile(buf, contentType) {
+  const m = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!m) throw new Error('无效的 multipart/form-data 边界');
+  const boundary = m[1] || m[2];
+  const delim = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from('\r\n\r\n');
+
+  let pos = buf.indexOf(delim);
+  while (pos >= 0) {
+    const start = pos + delim.length;
+    if (buf[start] === 45 && buf[start + 1] === 45) break; // -- closing boundary
+    const partStart = buf[start] === 13 && buf[start + 1] === 10 ? start + 2 : start;
+    const nextPos = buf.indexOf(delim, partStart);
+    if (nextPos < 0) break;
+
+    const part = buf.subarray(partStart, nextPos >= 2 && buf[nextPos - 2] === 13 && buf[nextPos - 1] === 10 ? nextPos - 2 : nextPos);
+    const sepIdx = part.indexOf(headerSep);
+    if (sepIdx > 0) {
+      const headersStr = part.subarray(0, sepIdx).toString('utf8');
+      const fileData = part.subarray(sepIdx + 4);
+      const dispMatch = headersStr.match(/content-disposition:[^\r\n]*filename="([^"]+)"/i);
+      if (dispMatch) {
+        const typeMatch = headersStr.match(/content-type:\s*([^\r\n;]+)/i);
+        return {
+          name: dispMatch[1],
+          mimeType: typeMatch ? typeMatch[1].trim() : 'application/octet-stream',
+          base64: fileData.toString('base64'),
+        };
+      }
+    }
+    pos = nextPos;
+  }
+  throw new Error('未在表单中找到上传文件');
+}
+
+function requireAuth(req, res) {
+  const cookies = parseCookies(req);
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const token = cookies[COOKIE_NAME] || bearer;
+  const session = validateSessionToken(token);
+  if (!session) {
+    sendJson(res, 401, { ok: false, error: '未登录或会话已过期', code: 'UNAUTHORIZED' });
+    return null;
+  }
+  return session;
+}
+
+function serveStaticFile(res, filePath) {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    res.writeHead(404);
+    res.end('Not Found');
+    return;
+  }
+  const mime = getMimeType(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const base = path.basename(filePath);
+  const isFont = ext === '.woff2' || ext === '.woff';
+  const noCache = ext === '.html' || ext === '.js' || ext === '.css' || base === 'sw.js';
+
+  if (path.resolve(filePath) === path.join(PUBLIC_DIR, 'index.html')) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const injected = raw.replace(
+      '</head>',
+      `  <meta name="app-build" content="${SERVER_BUILD_HASH}" />\n  <meta name="app-version" content="v${APP_VERSION}" />\n</head>`,
+    );
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'no-cache',
+    });
+    res.end(injected);
+    return;
+  }
+
+  const headers = {
+    'Content-Type': mime,
+    'Cache-Control': isFont
+      ? 'public, max-age=31536000, immutable'
+      : (noCache ? 'no-cache' : 'public, max-age=3600'),
+  };
+  if (base === 'sw.js') {
+    headers['Service-Worker-Allowed'] = '/';
+  }
+  res.writeHead(200, headers);
+  fs.createReadStream(filePath).pipe(res);
+}
+
+// --- Changelog Parser ---
+
+function parseSemverTuple(verStr = '') {
+  const m = String(verStr || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return [0, 0, 0];
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function classifyChangelogTag(headings = []) {
+  const joined = headings.join(' ').toLowerCase();
+  const hasAdd = /added|feat|new|新增/.test(joined);
+  const hasUpd = /upgraded|changed|更新/.test(joined);
+  const hasFix = /fixed|bug|修复/.test(joined);
+  const hasOpt = /polished|opt|perf|优化/.test(joined);
+  if (hasAdd && !hasUpd && !hasFix) return '新增';
+  if (hasFix && !hasAdd && !hasUpd) return '修复';
+  if (hasOpt && !hasAdd && !hasUpd) return '优化';
+  if (hasAdd) return '新增';
+  if (hasUpd) return '更新';
+  return '优化';
+}
+
+function parseChangelogFile() {
+  try {
+    if (!fs.existsSync(CHANGELOG_PATH)) {
+      return { ok: true, current_version: `v${APP_VERSION}`, latest_date: '', total: 0, entries: [] };
+    }
+    const st = fs.statSync(CHANGELOG_PATH);
+    if (changelogCache.payload && changelogCache.mtimeMs === st.mtimeMs) {
+      return changelogCache.payload;
+    }
+    const raw = fs.readFileSync(CHANGELOG_PATH, 'utf8').replace(/\r\n/g, '\n');
+    const lines = raw.split('\n');
+    const entries = [];
+    let cur = null;
+
+    const flushCur = () => {
+      if (!cur) return;
+      cur.tag = classifyChangelogTag(cur._headings);
+      const firstLead = cur.changes[0]?.lead || cur.changes[0]?.text || '';
+      cur.title = firstLead.replace(/（[^）]*）/g, '').slice(0, 48) || `版本 ${cur.version} 更新`;
+      delete cur._headings;
+      entries.push(cur);
+      cur = null;
+    };
+
+    for (const line of lines) {
+      const h2 = line.match(/^##\s+\[?v?([0-9]+\.[0-9]+\.[0-9]+)\]?\s*(?:[-–—]\s*(\d{4}-\d{2}-\d{2}))?/i);
+      if (h2) {
+        flushCur();
+        cur = {
+          version: `v${h2[1]}`,
+          date: h2[2] || '',
+          tag: '更新',
+          title: '',
+          changes: [],
+          _headings: [],
+        };
+        continue;
+      }
+      if (!cur) continue;
+      const h3 = line.match(/^###\s+(.+)$/);
+      if (h3) {
+        cur._headings.push(h3[1].trim());
+        continue;
+      }
+      const bullet = line.match(/^(\s*)[-*]\s+(.+)$/);
+      if (bullet) {
+        const indent = bullet[1].length;
+        const body = bullet[2].trim();
+        const leadMatch = body.match(/^\*\*(.+?)\*\*(?:[：:]\s*(.*))?$/);
+        if (leadMatch) {
+          cur.changes.push({
+            lead: leadMatch[1].trim(),
+            text: (leadMatch[2] || '').trim(),
+            sub: indent >= 2,
+          });
+        } else {
+          cur.changes.push({ lead: '', text: body.replace(/\*\*(.+?)\*\*/g, '$1'), sub: indent >= 2 });
+        }
+      }
+    }
+    flushCur();
+
+    entries.sort((a, b) => {
+      const da = a.date || '';
+      const db = b.date || '';
+      if (da !== db) return db.localeCompare(da);
+      const va = parseSemverTuple(a.version);
+      const vb = parseSemverTuple(b.version);
+      for (let i = 0; i < 3; i += 1) {
+        if (va[i] !== vb[i]) return vb[i] - va[i];
+      }
+      return 0;
+    });
+
+    const payload = {
+      ok: true,
+      current_version: `v${APP_VERSION}`,
+      latest_date: entries[0]?.date || '',
+      total: entries.length,
+      entries,
+    };
+    changelogCache = { mtimeMs: st.mtimeMs, payload };
+    return payload;
+  } catch (err) {
+    return { ok: false, error: err?.message || '读取更新日志失败', current_version: `v${APP_VERSION}`, entries: [] };
+  }
+}
+
+// --- Markdown Export Formatter ---
+
+function exportThreadToMarkdown(thread) {
+  const lines = [];
+  lines.push(`# ${thread.title || 'Codex 会话记录'}`);
+  lines.push('');
+  lines.push(`- **会话 ID**: \`${thread.id}\``);
+  if (thread.cwd) lines.push(`- **工作区**: \`${thread.cwd}\``);
+  if (thread.model) lines.push(`- **模型**: \`${thread.model}\``);
+  if (thread.createdAt) lines.push(`- **创建时间**: ${thread.createdAt}`);
+  lines.push(`- **导出时间**: ${new Date().toISOString()}`);
+  lines.push('');
+  lines.push('---');
+  lines.push('');
+
+  const items = Array.isArray(thread.items) ? thread.items : [];
+  for (const item of items) {
+    const t = item.type || '';
+    if (t === 'userMessage') {
+      const text = Array.isArray(item.content)
+        ? item.content.map((c) => (c?.type === 'text' ? c.text : (c?.type === 'localImage' ? `[图片: ${path.basename(c.path || '')}]` : ''))).filter(Boolean).join('\n')
+        : String(item.text || '');
+      lines.push('## 用户');
+      lines.push('');
+      lines.push(text.trim() || '(空消息)');
+      lines.push('');
+    } else if (t === 'agentMessage') {
+      lines.push('## Codex');
+      lines.push('');
+      lines.push(String(item.text || '').trim());
+      lines.push('');
+    } else if (t === 'reasoning') {
+      const sum = Array.isArray(item.summary) ? item.summary.join('\n') : String(item.reasoningSummary || '');
+      if (sum.trim()) {
+        lines.push('<details><summary>思考摘要</summary>');
+        lines.push('');
+        lines.push(sum.trim());
+        lines.push('');
+        lines.push('</details>');
+        lines.push('');
+      }
+    } else if (t === 'commandExecution') {
+      const cmd = Array.isArray(item.command) ? item.command.join(' ') : String(item.command || '');
+      lines.push(`### 命令执行: \`${cmd}\``);
+      if (item.aggregatedOutput) {
+        lines.push('');
+        lines.push('```text');
+        lines.push(String(item.aggregatedOutput).trimEnd().slice(0, 8000));
+        lines.push('```');
+      }
+      lines.push('');
+    } else if (t === 'fileChange') {
+      lines.push('### 文件变更');
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      for (const c of changes) {
+        lines.push(`- \`${c.path || ''}\` (${c.kind?.type || c.kind || 'modified'})`);
+        if (c.diff) {
+          lines.push('```diff');
+          lines.push(String(c.diff).trimEnd().slice(0, 8000));
+          lines.push('```');
+        }
+      }
+      lines.push('');
+    } else if (t === 'plan' && item.text) {
+      lines.push('### 计划');
+      lines.push('');
+      lines.push(String(item.text).trim());
+      lines.push('');
+    }
+  }
+  return lines.join('\n');
+}
+
+// --- Local Fuzzy File Search Fallback ---
+
+function localFuzzyFileSearch(rootDir, query, limit = 30) {
+  const resolved = path.resolve(rootDir || getConfig().defaultCwd);
+  if (!fs.existsSync(resolved)) return [];
+  const q = String(query || '').trim().toLowerCase();
+  const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '__pycache__', '.venv', 'target']);
+  const results = [];
+  const queue = [resolved];
+  let visited = 0;
+  const maxVisit = 2500;
+
+  while (queue.length > 0 && visited < maxVisit) {
+    const dir = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      visited += 1;
+      if (visited >= maxVisit) break;
+      if (ent.isDirectory()) {
+        if (!skipDirs.has(ent.name)) {
+          queue.push(path.join(dir, ent.name));
+        }
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      const full = path.join(dir, ent.name);
+      const rel = path.relative(resolved, full);
+      const lowerRel = rel.toLowerCase();
+      if (!q || lowerRel.includes(q)) {
+        const nameMatch = ent.name.toLowerCase().includes(q) ? 2 : 1;
+        results.push({
+          root: resolved,
+          path: rel,
+          fullPath: full,
+          file_name: ent.name,
+          score: nameMatch * 100 - rel.length,
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  return results.slice(0, limit);
+}
+
+// --- Approval Response Normalizer ---
+
+function buildApprovalResponsePayload(pending, body = {}) {
+  if (body.error) return { error: body.error };
+  if (body.result !== undefined) return { result: body.result };
+
+  const kind = pending?.kind || 'other';
+  if (kind === 'user_input') {
+    const rawAnswers = body.answers && typeof body.answers === 'object' ? body.answers : {};
+    const normalized = {};
+    for (const [qId, val] of Object.entries(rawAnswers)) {
+      if (val && typeof val === 'object' && Array.isArray(val.answers)) {
+        normalized[qId] = { answers: val.answers.map(String) };
+      } else if (Array.isArray(val)) {
+        normalized[qId] = { answers: val.map(String) };
+      } else if (val !== undefined && val !== null) {
+        normalized[qId] = { answers: [String(val)] };
+      }
+    }
+    return { answers: normalized };
+  }
+
+  if (kind === 'permissions_approval') {
+    if (body.permissions && typeof body.permissions === 'object') {
+      return {
+        permissions: body.permissions,
+        ...(body.scope ? { scope: body.scope } : {}),
+      };
+    }
+    const dec = String(body.decision || '').trim();
+    if (dec === 'accept' || dec === 'approve' || dec === 'allow') {
+      return {
+        permissions: pending?.params?.permissions || {},
+        scope: body.scope || 'turn',
+      };
+    }
+    if (dec === 'acceptForSession' || dec === 'allow_session') {
+      return {
+        permissions: pending?.params?.permissions || {},
+        scope: 'session',
+      };
+    }
+    return { permissions: {} };
+  }
+
+  if (kind === 'mcp_elicitation') {
+    const dec = String(body.action || body.decision || 'decline').trim();
+    const action = ['accept', 'approve', 'allow'].includes(dec)
+      ? 'accept'
+      : (dec === 'cancel' ? 'cancel' : 'decline');
+    return {
+      action,
+      ...(body.content !== undefined ? { content: body.content } : {}),
+    };
+  }
+
+  // command_approval / file_approval
+  const rawDec = body.decision;
+  if (rawDec && typeof rawDec === 'object') {
+    return { decision: rawDec };
+  }
+  const decMap = {
+    accept: 'accept',
+    approve: 'accept',
+    allow: 'accept',
+    allow_once: 'accept',
+    acceptForSession: 'acceptForSession',
+    allow_session: 'acceptForSession',
+    session: 'acceptForSession',
+    decline: 'decline',
+    deny: 'decline',
+    reject: 'decline',
+    cancel: 'cancel',
+  };
+  const decision = decMap[String(rawDec || 'decline')] || 'decline';
+  return { decision };
+}
+
+// --- API Router ---
+
+async function handleApi(req, res, urlObj) {
+  const p = urlObj.pathname;
+  const method = req.method || 'GET';
+
+  // --- Public Endpoints ---
+
+  if (p === '/api/health' && method === 'GET') {
+    const status = codexBridge.getStatus();
+    return sendJson(res, 200, {
+      ok: true,
+      service: 'codex-lan',
+      version: `v${APP_VERSION}`,
+      build: SERVER_BUILD_HASH,
+      codexReady: status.state === 'connected',
+      connectionState: status.state,
+      connectionMode: status.mode || 'disconnected',
+      codexVersion: status.serverInfo?.userAgent || '',
+      activeTurnsCount: status.activeTurnsCount,
+      pendingApprovalsCount: status.pendingApprovalsCount,
+    });
+  }
+
+  if (p === '/api/changelog' && method === 'GET') {
+    return sendJson(res, 200, parseChangelogFile());
+  }
+
+  if (p === '/api/auth/status' && method === 'GET') {
+    const cookies = parseCookies(req);
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const session = validateSessionToken(cookies[COOKIE_NAME] || bearer);
+    return sendJson(res, 200, {
+      ok: true,
+      authenticated: Boolean(session),
+      device: session ? { id: session.id, device: session.device, ip: session.ip } : null,
+    });
+  }
+
+  if (p === '/api/auth/login' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const result = verifyLogin(body.pin, getClientIp(req), req.headers['user-agent']);
+    if (!result.ok) {
+      return sendJson(res, result.status || 401, { ok: false, error: result.error });
+    }
+    const maxAge = 365 * 24 * 60 * 60;
+    const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+    const cookie = `${COOKIE_NAME}=${encodeURIComponent(result.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isHttps ? '; Secure' : ''}`;
+    return sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        device: { id: result.session.id, device: result.session.device },
+        expiresInDays: 365,
+      },
+      { 'Set-Cookie': cookie },
+    );
+  }
+
+  if (p === '/api/auth/logout' && method === 'POST') {
+    const cookies = parseCookies(req);
+    const session = validateSessionToken(cookies[COOKIE_NAME]);
+    if (session) revokeSession(session.id);
+    const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+    const clearCookie = `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`;
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
+  }
+
+  // --- Auth Gate ---
+
+  const authSession = requireAuth(req, res);
+  if (!authSession) return;
+
+  // --- SSE Stream ---
+
+  if (p === '/api/events' && method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    const pendingApprovals = codexBridge
+      .listPendingApprovals()
+      .filter((a) => !a.threadId || !isBtwThreadId(a.threadId));
+    res.write(`data: ${JSON.stringify({
+      type: 'connected',
+      ts: Date.now(),
+      codexStatus: codexBridge.getStatus(),
+      pendingApprovals,
+      rateLimits: codexBridge.getLatestRateLimits(),
+    })}\n\n`);
+    sseClients.add(res);
+    req.on('close', () => sseClients.delete(res));
+    return;
+  }
+
+  // --- Config & Notifications ---
+
+  if (p === '/api/config' && method === 'GET') {
+    return sendJson(res, 200, {
+      ok: true,
+      config: getPublicConfig(),
+      devices: listActiveDevices(authSession.id),
+      network: getNetworkAddresses(PORT),
+      codexStatus: codexBridge.getStatus(),
+      searchStats: searchIndex.getStats(),
+    });
+  }
+
+  if (p === '/api/config' && (method === 'PATCH' || method === 'POST')) {
+    const body = await readJsonBody(req, 65536);
+    const patch = {};
+    if (typeof body.defaultCwd === 'string' && body.defaultCwd.trim()) patch.defaultCwd = body.defaultCwd.trim();
+    if (typeof body.defaultModel === 'string') patch.defaultModel = body.defaultModel.trim();
+    if (typeof body.defaultEffort === 'string') patch.defaultEffort = body.defaultEffort.trim();
+    if (typeof body.defaultSandbox === 'string') patch.defaultSandbox = body.defaultSandbox.trim();
+    if (typeof body.defaultApprovalPolicy === 'string') patch.defaultApprovalPolicy = body.defaultApprovalPolicy.trim();
+    if (typeof body.runningSendPolicy === 'string' && ['steer', 'queue', 'interrupt'].includes(body.runningSendPolicy)) {
+      patch.runningSendPolicy = body.runningSendPolicy;
+    }
+    if (typeof body.useSharedDaemon === 'boolean') patch.useSharedDaemon = body.useSharedDaemon;
+    if (typeof body.autoStartDaemon === 'boolean') patch.autoStartDaemon = body.autoStartDaemon;
+    if (Array.isArray(body.pinnedWorkspaces)) patch.pinnedWorkspaces = body.pinnedWorkspaces.slice(0, 30);
+    if (Array.isArray(body.customPrompts)) patch.customPrompts = body.customPrompts.slice(0, 40);
+    if (Array.isArray(body.quickPhrases)) patch.quickPhrases = body.quickPhrases.slice(0, 16);
+    if (body.bark && typeof body.bark === 'object') {
+      patch.bark = {
+        enabled: Boolean(body.bark.enabled),
+        url: String(body.bark.url || '').trim(),
+        notifyOnComplete: body.bark.notifyOnComplete !== false,
+        notifyOnApproval: body.bark.notifyOnApproval !== false,
+        notifyOnUserInput: body.bark.notifyOnUserInput !== false,
+        notifyOnError: body.bark.notifyOnError !== false,
+        sound: String(body.bark.sound || 'bell').trim(),
+      };
+    }
+    if (body.uiPrefs && typeof body.uiPrefs === 'object') {
+      patch.uiPrefs = {
+        ...(typeof body.uiPrefs.theme === 'string' ? { theme: body.uiPrefs.theme } : {}),
+        ...(typeof body.uiPrefs.style === 'string' ? { style: body.uiPrefs.style } : {}),
+        ...(typeof body.uiPrefs.fontZoom === 'number' ? { fontZoom: body.uiPrefs.fontZoom } : {}),
+        ...(typeof body.uiPrefs.sfxEnabled === 'boolean' ? { sfxEnabled: body.uiPrefs.sfxEnabled } : {}),
+      };
+    }
+
+    const prevUseDaemon = getConfig().useSharedDaemon;
+    saveConfig(patch);
+    const pub = getPublicConfig();
+
+    if (typeof patch.useSharedDaemon === 'boolean' && patch.useSharedDaemon !== prevUseDaemon) {
+      codexBridge.reconnect().catch(() => {});
+    }
+
+    broadcastSse({ type: 'config_updated', config: pub, ts: Date.now() });
+    return sendJson(res, 200, { ok: true, config: pub });
+  }
+
+  if (p === '/api/config/pin' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    setPin(body.newPin);
+    if (body.revokeOthers) revokeAllOtherSessions(authSession.id);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/config/devices/revoke' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    if (body.allOthers) revokeAllOtherSessions(authSession.id);
+    else if (body.sessionId) revokeSession(body.sessionId);
+    return sendJson(res, 200, { ok: true, devices: listActiveDevices(authSession.id) });
+  }
+
+  if (p === '/api/notify/test' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const cfg = getConfig();
+    const resBark = await testBark(body.url || cfg.bark?.url, body.sound || cfg.bark?.sound);
+    return sendJson(res, 200, resBark);
+  }
+
+  // --- Codex Runtime ---
+
+  if (p === '/api/codex/status' && method === 'GET') {
+    return sendJson(res, 200, { ok: true, ...codexBridge.getStatus() });
+  }
+
+  if (p === '/api/codex/reconnect' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    const status = await codexBridge.reconnect({
+      forceMode: body.forceMode || null,
+      autoStartDaemon: typeof body.autoStartDaemon === 'boolean' ? body.autoStartDaemon : undefined,
+    });
+    return sendJson(res, 200, { ok: true, status });
+  }
+
+  if (p === '/api/codex/models' && method === 'GET') {
+    const includeHidden = urlObj.searchParams.get('includeHidden') === '1';
+    const resModels = await codexBridge.listModels({ includeHidden });
+    const models = Array.isArray(resModels?.data)
+      ? resModels.data
+      : (Array.isArray(resModels?.models) ? resModels.models : []);
+    return sendJson(res, 200, { ok: true, models });
+  }
+
+  if (p === '/api/codex/skills' && method === 'GET') {
+    const cwd = urlObj.searchParams.get('cwd') || '';
+    const params = cwd ? { cwds: [path.resolve(cwd)] } : {};
+    const resSkills = await codexBridge.listSkills(params);
+    const data = Array.isArray(resSkills?.data) ? resSkills.data : [];
+    const skills = [];
+    const seen = new Set();
+    for (const bucket of data) {
+      const list = Array.isArray(bucket?.skills) ? bucket.skills : [];
+      for (const sk of list) {
+        const key = sk?.name || sk?.path;
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        skills.push(sk);
+      }
+    }
+    return sendJson(res, 200, { ok: true, skills, byCwd: data });
+  }
+
+  if (p === '/api/codex/mcp' && method === 'GET') {
+    const resMcp = await codexBridge.listMcpServers();
+    const servers = Array.isArray(resMcp?.data)
+      ? resMcp.data
+      : (Array.isArray(resMcp?.servers) ? resMcp.servers : []);
+    return sendJson(res, 200, { ok: true, servers });
+  }
+
+  if (p === '/api/codex/rate-limits' && method === 'GET') {
+    const [rlRes, usageRes] = await Promise.all([
+      codexBridge.readRateLimits().catch(() => null),
+      codexBridge.readUsage().catch(() => null),
+    ]);
+    return sendJson(res, 200, {
+      ok: true,
+      rateLimits: rlRes?.rateLimits || rlRes || codexBridge.getLatestRateLimits(),
+      usage: usageRes || null,
+    });
+  }
+
+  // --- Threads CRUD & Actions ---
+
+  if (p === '/api/threads' && method === 'GET') {
+    const archivedParam = urlObj.searchParams.get('archived');
+    const limit = Math.max(1, Math.min(200, Number(urlObj.searchParams.get('limit') || 100)));
+    const cwdFilter = urlObj.searchParams.get('cwd') || '';
+    const searchTerm = urlObj.searchParams.get('q') || '';
+
+    const rpcParams = { limit };
+    if (archivedParam === '1' || archivedParam === 'true') rpcParams.archived = true;
+    else if (archivedParam === '0' || archivedParam === 'false') rpcParams.archived = false;
+    if (cwdFilter) rpcParams.cwd = cwdFilter;
+    if (searchTerm) rpcParams.searchTerm = searchTerm;
+
+    const listRes = await codexBridge.listThreads(rpcParams);
+    const rawList = Array.isArray(listRes?.data)
+      ? listRes.data
+      : (Array.isArray(listRes?.threads) ? listRes.threads : []);
+
+    const btwIds = loadBtwThreadIds();
+    const annCache = loadAnnotationsCache();
+
+    const threads = [];
+    const indexBatch = [];
+    for (const raw of rawList) {
+      if (!raw || !raw.id) continue;
+      if (btwIds.has(raw.id)) continue;
+      const norm = normalizeThreadSummary(raw, annCache);
+      if (archivedParam !== '1' && archivedParam !== 'true' && archivedParam !== 'all' && norm.archived) {
+        continue;
+      }
+      threads.push(norm);
+      indexBatch.push({
+        threadId: norm.id,
+        title: norm.title,
+        cwd: norm.cwd,
+        body: norm.preview || '',
+        updatedAt: norm.lastActivityMs || Date.now(),
+        archived: norm.archived,
+        partial: true,
+      });
+    }
+
+    if (indexBatch.length > 0) {
+      try { searchIndex.indexThreadsBatch(indexBatch); } catch {}
+    }
+
+    threads.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (b.lastActivityMs || 0) - (a.lastActivityMs || 0);
+    });
+
+    const groups = groupThreadsByCwd(threads);
+    const pendingApprovals = codexBridge
+      .listPendingApprovals()
+      .filter((a) => !a.threadId || !btwIds.has(a.threadId));
+
+    return sendJson(res, 200, {
+      ok: true,
+      threads,
+      groups,
+      nextCursor: listRes?.nextCursor || null,
+      pendingApprovals,
+    });
+  }
+
+  if (p === '/api/threads' && method === 'POST') {
+    const body = await readJsonBody(req, 16384);
+    const cfg = getConfig();
+    const cwd = String(body.cwd || cfg.defaultCwd || os.homedir()).trim();
+    const model = String(body.model || cfg.defaultModel || '').trim() || undefined;
+    const effort = String(body.effort || body.reasoningEffort || cfg.defaultEffort || '').trim();
+    const sandbox = String(body.sandbox || cfg.defaultSandbox || 'workspace-write').trim();
+    const approvalPolicy = String(body.approvalPolicy || cfg.defaultApprovalPolicy || 'on-request').trim();
+
+    const startRes = await codexBridge.startThread({
+      cwd,
+      model,
+      sandbox,
+      approvalPolicy,
+      personality: body.personality || undefined,
+    });
+    const rawThread = startRes?.thread;
+    if (!rawThread?.id) {
+      throw new Error('创建会话失败：Codex 未返回线程信息');
+    }
+    recordRecentWorkspace(cwd);
+
+    const annPatch = {
+      model: model || rawThread.model || '',
+      effort,
+      sandbox,
+      approvalPolicy,
+    };
+    if (typeof body.title === 'string' && body.title.trim()) {
+      annPatch.title = body.title.trim();
+      await codexBridge.setThreadName(rawThread.id, body.title.trim()).catch(() => {});
+    }
+    upsertAnnotation(rawThread.id, annPatch, { manual: Boolean(body.title) });
+
+    const thread = normalizeFullThread(rawThread);
+    searchIndex.indexThread({
+      threadId: thread.id,
+      title: thread.title,
+      cwd: thread.cwd,
+      body: '',
+      updatedAt: Date.now(),
+      archived: false,
+      partial: true,
+    });
+
+    return sendJson(res, 200, { ok: true, thread });
+  }
+
+  let m;
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'GET') {
+    const tid = decodeURIComponent(m[1]);
+    const includeTurns = urlObj.searchParams.get('turns') !== '0';
+    const readRes = await codexBridge.readThread(tid, { includeTurns });
+    const rawThread = readRes?.thread;
+    if (!rawThread) {
+      return sendJson(res, 404, { ok: false, error: '未找到指定会话' });
+    }
+    const thread = normalizeFullThread(rawThread);
+    if (includeTurns && !isBtwThreadId(tid)) {
+      try {
+        searchIndex.indexThread({
+          threadId: thread.id,
+          title: thread.title,
+          cwd: thread.cwd,
+          body: extractThreadSearchText(rawThread),
+          updatedAt: thread.lastActivityMs || Date.now(),
+          archived: thread.archived,
+          partial: false,
+        });
+      } catch {}
+    }
+    return sendJson(res, 200, { ok: true, thread });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'PATCH') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 16384);
+    const annPatch = {};
+
+    if (typeof body.title === 'string' && body.title.trim()) {
+      const cleanTitle = body.title.trim();
+      annPatch.title = cleanTitle;
+      await codexBridge.setThreadName(tid, cleanTitle).catch(() => {});
+    }
+    if (typeof body.pinned === 'boolean') annPatch.pinned = body.pinned;
+    if (typeof body.starred === 'boolean') annPatch.starred = body.starred;
+    if (typeof body.archived === 'boolean') {
+      annPatch.archived = body.archived;
+      if (body.archived) {
+        await codexBridge.archiveThread(tid).catch(() => {});
+      } else {
+        await codexBridge.unarchiveThread(tid).catch(() => {});
+      }
+    }
+    if (typeof body.model === 'string') annPatch.model = body.model.trim();
+    if (typeof body.effort === 'string') annPatch.effort = body.effort.trim();
+    if (typeof body.reasoningEffort === 'string') annPatch.effort = body.reasoningEffort.trim();
+    if (typeof body.sandbox === 'string') annPatch.sandbox = body.sandbox.trim();
+    if (typeof body.approvalPolicy === 'string') annPatch.approvalPolicy = body.approvalPolicy.trim();
+
+    upsertAnnotation(tid, annPatch, { manual: typeof body.title === 'string' });
+
+    const readRes = await codexBridge.readThread(tid, { includeTurns: false }).catch(() => null);
+    const thread = readRes?.thread
+      ? normalizeThreadSummary(readRes.thread)
+      : { id: tid, ...annPatch };
+
+    searchIndex.indexThread({
+      threadId: tid,
+      title: thread.title,
+      cwd: thread.cwd,
+      updatedAt: thread.lastActivityMs || Date.now(),
+      archived: Boolean(thread.archived),
+      partial: true,
+    });
+
+    broadcastSse({
+      type: 'thread_updated',
+      method: 'local/patch',
+      threadId: tid,
+      thread,
+      ts: Date.now(),
+    });
+    return sendJson(res, 200, { ok: true, thread });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === 'DELETE') {
+    const tid = decodeURIComponent(m[1]);
+    threadQueues.delete(tid);
+    try {
+      await codexBridge.deleteThread(tid);
+    } catch {
+      await codexBridge.archiveThread(tid).catch(() => {});
+    }
+    deleteAnnotation(tid);
+    searchIndex.removeThread(tid);
+    await btwManager.delete(tid).catch(() => {});
+    broadcastSse({ type: 'thread_deleted', threadId: tid, ts: Date.now() });
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/fork$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 16384);
+    const forkRes = await codexBridge.forkThread(tid, {
+      cwd: body.cwd || undefined,
+      model: body.model || undefined,
+      sandbox: body.sandbox || undefined,
+      approvalPolicy: body.approvalPolicy || undefined,
+      lastTurnId: body.lastTurnId || body.turnId || undefined,
+    });
+    const rawThread = forkRes?.thread;
+    if (!rawThread?.id) {
+      throw new Error('分支会话创建失败');
+    }
+    const thread = normalizeFullThread(rawThread);
+    searchIndex.indexThread({
+      threadId: thread.id,
+      title: thread.title,
+      cwd: thread.cwd,
+      body: extractThreadSearchText(rawThread),
+      updatedAt: Date.now(),
+      archived: false,
+      partial: false,
+    });
+    return sendJson(res, 200, { ok: true, thread });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/compact$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    let result;
+    try {
+      result = await codexBridge.compactThread(tid);
+    } catch (err) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('not loaded') || msg.includes('not found')) {
+        await codexBridge.resumeThread(tid);
+        result = await codexBridge.compactThread(tid);
+      } else {
+        throw err;
+      }
+    }
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/revert$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 8192);
+    let beforeTurnId = String(body.beforeTurnId || body.turnId || '').trim();
+    if (!beforeTurnId) {
+      const numTurns = Math.max(1, Number(body.numTurns || 1));
+      const readRes = await codexBridge.readThread(tid, { includeTurns: true });
+      const turns = Array.isArray(readRes?.thread?.turns) ? readRes.thread.turns : [];
+      if (turns.length === 0) {
+        throw new Error('当前会话没有可回退的轮次');
+      }
+      const targetIdx = Math.max(0, turns.length - numTurns);
+      beforeTurnId = turns[targetIdx]?.id || '';
+    }
+    if (!beforeTurnId) {
+      throw new Error('无法确定回退目标轮次 ID');
+    }
+    try {
+      await codexBridge.revertThread(tid, beforeTurnId);
+    } catch (err) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('not loaded') || msg.includes('not found')) {
+        await codexBridge.resumeThread(tid);
+        await codexBridge.revertThread(tid, beforeTurnId);
+      } else {
+        throw err;
+      }
+    }
+    const afterRes = await codexBridge.readThread(tid, { includeTurns: true });
+    const thread = afterRes?.thread ? normalizeFullThread(afterRes.thread) : null;
+    if (afterRes?.thread) {
+      searchIndex.indexThread({
+        threadId: tid,
+        title: thread.title,
+        cwd: thread.cwd,
+        body: extractThreadSearchText(afterRes.thread),
+        updatedAt: Date.now(),
+        archived: thread.archived,
+        partial: false,
+      });
+    }
+    return sendJson(res, 200, { ok: true, beforeTurnId, thread });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/export$/)) && method === 'GET') {
+    const tid = decodeURIComponent(m[1]);
+    const readRes = await codexBridge.readThread(tid, { includeTurns: true });
+    if (!readRes?.thread) {
+      return sendJson(res, 404, { ok: false, error: '未找到指定会话' });
+    }
+    const thread = normalizeFullThread(readRes.thread);
+    const markdown = exportThreadToMarkdown(thread);
+    const safeTitle = String(thread.title || tid)
+      .replace(/[\\/:*?"<>|\r\n]/g, '_')
+      .slice(0, 60);
+    const filename = `${safeTitle}.md`;
+
+    if (urlObj.searchParams.get('format') === 'json') {
+      return sendJson(res, 200, { ok: true, filename, markdown });
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Disposition': `attachment; filename="codex-thread.md"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    });
+    res.end(markdown);
+    return;
+  }
+
+  // --- Turns ---
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/turns$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    const result = await dispatchTurnForThread(tid, body);
+    return sendJson(res, 200, result);
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/queue\/([^/]+)$/)) && method === 'DELETE') {
+    const tid = decodeURIComponent(m[1]);
+    const qid = decodeURIComponent(m[2]);
+    const queue = (threadQueues.get(tid) || []).filter((q) => q.queueId !== qid);
+    if (queue.length > 0) threadQueues.set(tid, queue);
+    else threadQueues.delete(tid);
+    const queuedTurns = queue.map((q) => ({ queueId: q.queueId, text: q.text, createdAt: q.createdAt }));
+    broadcastSse({
+      type: 'turn_queued',
+      threadId: tid,
+      queuedCount: queuedTurns.length,
+      queuedTurns,
+      ts: Date.now(),
+    });
+    return sendJson(res, 200, { ok: true, queuedCount: queuedTurns.length, queuedTurns });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/interrupt$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 4096);
+    if (body.clearQueue) threadQueues.delete(tid);
+    const result = await codexBridge.interruptTurn(tid, body.turnId || null);
+    return sendJson(res, 200, { ok: true, result });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/review$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 16384);
+    let target = body.target;
+    if (!target) {
+      if (body.baseBranch) {
+        target = { type: 'baseBranch', branch: String(body.baseBranch) };
+      } else if (body.commit || body.sha) {
+        target = { type: 'commit', sha: String(body.commit || body.sha), ...(body.title ? { title: body.title } : {}) };
+      } else if (body.instructions) {
+        target = { type: 'custom', instructions: String(body.instructions) };
+      } else {
+        target = { type: 'uncommittedChanges' };
+      }
+    }
+    const review = await codexBridge.startReview(tid, {
+      target,
+      delivery: body.delivery || undefined,
+    });
+    return sendJson(res, 200, { ok: true, review });
+  }
+
+  // --- Approvals & User Input ---
+
+  if (p === '/api/approvals' && method === 'GET') {
+    const tid = urlObj.searchParams.get('threadId') || null;
+    const btwIds = loadBtwThreadIds();
+    const approvals = codexBridge
+      .listPendingApprovals(tid)
+      .filter((a) => !a.threadId || !btwIds.has(a.threadId));
+    return sendJson(res, 200, { ok: true, approvals });
+  }
+
+  if ((m = p.match(/^\/api\/approvals\/([^/]+)$/)) && method === 'POST') {
+    const rawReqId = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 32768);
+    const pending = codexBridge.listPendingApprovals().find((a) => String(a.requestId) === String(rawReqId));
+    const responsePayload = buildApprovalResponsePayload(pending, body);
+    const result = await codexBridge.respondToServerRequest(rawReqId, responsePayload);
+    return sendJson(res, 200, result);
+  }
+
+  // --- BTW Side-Question Workbench ---
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw$/)) && method === 'GET') {
+    const tid = decodeURIComponent(m[1]);
+    const data = btwManager.getThread(tid);
+    return sendJson(res, 200, { ok: true, threadId: tid, ...data });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/ask$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 65536);
+    const resAsk = await btwManager.ask(tid, {
+      question: body.question,
+      model: body.model,
+      effort: body.effort || body.reasoningEffort,
+      cwd: body.cwd,
+    });
+    return sendJson(res, 200, { ok: true, ...resAsk });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/cancel$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const resCancel = await btwManager.cancel(tid);
+    return sendJson(res, 200, resCancel);
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw\/merge$/)) && method === 'POST') {
+    const tid = decodeURIComponent(m[1]);
+    const body = await readJsonBody(req, 32768);
+    const btwIds = Array.isArray(body.btwIds)
+      ? body.btwIds
+      : (body.btwId ? [body.btwId] : null);
+    const merged = btwManager.merge(tid, { btwIds });
+
+    let turnResult = null;
+    if (body.sendToMain === true) {
+      turnResult = await dispatchTurnForThread(tid, {
+        text: merged.prompt,
+        mode: body.mode || undefined,
+      });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      prompt: merged.prompt,
+      mergedIds: merged.mergedIds,
+      entries: merged.entries,
+      turnResult,
+    });
+  }
+
+  if ((m = p.match(/^\/api\/threads\/([^/]+)\/btw$/)) && method === 'DELETE') {
+    const tid = decodeURIComponent(m[1]);
+    const btwId = urlObj.searchParams.get('btwId') || '';
+    const entries = await btwManager.delete(tid, btwId);
+    return sendJson(res, 200, { ok: true, entries });
+  }
+
+  // --- Search ---
+
+  if (p === '/api/search' && method === 'GET') {
+    const q = urlObj.searchParams.get('q') || '';
+    const limit = Number(urlObj.searchParams.get('limit') || 30);
+    const cwd = urlObj.searchParams.get('cwd') || '';
+    const includeArchived = urlObj.searchParams.get('archived') === '1';
+    const results = searchIndex.search(q, { limit, cwd, includeArchived });
+    return sendJson(res, 200, { ok: true, query: q, results });
+  }
+
+  // --- Workspaces & Files ---
+
+  if (p === '/api/workspaces' && method === 'GET') {
+    const cfg = getConfig();
+    const discovered = [];
+    const seen = new Set();
+    for (const w of (cfg.pinnedWorkspaces || [])) {
+      if (w?.path) seen.add(path.resolve(w.path));
+    }
+    for (const r of (cfg.recentWorkspaces || [])) {
+      if (r) seen.add(path.resolve(r));
+    }
+    // Also discover active workspaces from recent Codex threads
+    try {
+      const listRes = await codexBridge.listThreads({ limit: 50 });
+      const rawList = Array.isArray(listRes?.data) ? listRes.data : [];
+      for (const t of rawList) {
+        if (!t?.cwd) continue;
+        const norm = path.resolve(t.cwd);
+        if (!seen.has(norm) && fs.existsSync(norm)) {
+          seen.add(norm);
+          discovered.push({ name: path.basename(norm) || norm, path: norm });
+        }
+      }
+    } catch {}
+    return sendJson(res, 200, {
+      ok: true,
+      defaultCwd: cfg.defaultCwd,
+      pinned: cfg.pinnedWorkspaces || [],
+      recent: cfg.recentWorkspaces || [],
+      discovered: discovered.slice(0, 20),
+    });
+  }
+
+  if (p === '/api/workspaces' && method === 'POST') {
+    const body = await readJsonBody(req, 8192);
+    if (body.action === 'unpin' || body.action === 'remove') {
+      const pinned = removePinnedWorkspace(body.path);
+      return sendJson(res, 200, { ok: true, pinned });
+    }
+    const pinned = addPinnedWorkspace(body.name, body.path);
+    return sendJson(res, 200, { ok: true, pinned });
+  }
+
+  if (p === '/api/workspace/tree' && method === 'GET') {
+    const dir = urlObj.searchParams.get('path') || getConfig().defaultCwd;
+    const showHidden = urlObj.searchParams.get('hidden') === '1';
+    const dirsOnly = urlObj.searchParams.get('dirsOnly') === '1';
+    const result = listDirectory(dir, { showHidden, dirsOnly });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
+
+  if (p === '/api/workspace/file' && method === 'GET') {
+    const target = urlObj.searchParams.get('path') || '';
+    if (!target) {
+      return sendJson(res, 400, { ok: false, error: '缺少 path 参数' });
+    }
+    if (urlObj.searchParams.get('raw') === '1') {
+      return serveStaticFile(res, path.resolve(target));
+    }
+    const preview = readFilePreview(target);
+    return sendJson(res, 200, { ok: true, ...preview });
+  }
+
+  if (p === '/api/workspace/fuzzy' && method === 'GET') {
+    const query = (urlObj.searchParams.get('q') || urlObj.searchParams.get('query') || '').trim();
+    const cwd = urlObj.searchParams.get('cwd') || getConfig().defaultCwd;
+    const limit = Math.max(1, Math.min(100, Number(urlObj.searchParams.get('limit') || 30)));
+    if (!query) {
+      return sendJson(res, 200, { ok: true, files: [] });
+    }
+    try {
+      const rpcRes = await codexBridge.fuzzyFileSearch({ query, roots: [cwd] });
+      const files = (Array.isArray(rpcRes?.files) ? rpcRes.files : []).slice(0, limit);
+      return sendJson(res, 200, { ok: true, source: 'codex', files });
+    } catch {
+      const files = localFuzzyFileSearch(cwd, query, limit);
+      return sendJson(res, 200, { ok: true, source: 'local', files });
+    }
+  }
+
+  // --- Uploads ---
+
+  if (p === '/api/upload' && method === 'POST') {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    let payload;
+    if (contentType.startsWith('multipart/form-data')) {
+      const rawBuf = await readRawBody(req, 24 * 1024 * 1024);
+      payload = parseMultipartSingleFile(rawBuf, req.headers['content-type']);
+    } else {
+      payload = await readJsonBody(req, 24 * 1024 * 1024);
+    }
+    const attachment = saveUpload(payload);
+    return sendJson(res, 200, { ok: true, attachment });
+  }
+
+  if ((m = p.match(/^\/api\/uploads\/([^/]+)$/)) && method === 'GET') {
+    const full = resolveUploadPath(decodeURIComponent(m[1]));
+    return serveStaticFile(res, full);
+  }
+
+  // --- Workbench ---
+
+  if (p === '/api/workbench' && method === 'GET') {
+    const cwdParam = urlObj.searchParams.get('cwd') || getConfig().defaultCwd || '';
+    const state = getWorkbenchState(cwdParam);
+    return sendJson(res, 200, { ok: true, ...state });
+  }
+
+  if (p === '/api/workbench/prompts' && method === 'POST') {
+    const body = await readJsonBody(req, 65536);
+    const cwdParam = String(body.cwd || getConfig().defaultCwd || '');
+
+    if (body.action === 'delete' && body.id) {
+      deletePromptTemplate(body.id);
+    } else if (body.action === 'add' || (body.title && body.text)) {
+      addPromptTemplate({
+        id: body.id || '',
+        title: body.title,
+        category: body.category || '常用',
+        text: body.text,
+      });
+    } else {
+      const patch = {};
+      if (Array.isArray(body.promptTemplates)) patch.promptTemplates = body.promptTemplates;
+      else if (Array.isArray(body.prompts)) patch.promptTemplates = body.prompts;
+      if (Array.isArray(body.pinnedCommands)) patch.pinnedCommands = body.pinnedCommands;
+      if (Array.isArray(body.favoriteCapabilities)) patch.favoriteCapabilities = body.favoriteCapabilities;
+      if (body.customDescriptions && typeof body.customDescriptions === 'object') {
+        patch.customDescriptions = body.customDescriptions;
+      }
+      if (body.uiPrefs && typeof body.uiPrefs === 'object') patch.uiPrefs = body.uiPrefs;
+      saveSharedWorkbenchConfig(patch);
+
+      if (Array.isArray(body.customPrompts)) {
+        saveConfig({ customPrompts: body.customPrompts.slice(0, 40) });
+      }
+    }
+
+    const state = getWorkbenchState(cwdParam);
+    return sendJson(res, 200, { ok: true, state });
+  }
+
+  return sendJson(res, 404, { ok: false, error: `未知接口: ${method} ${p}` });
+}
+
+// --- HTTP Server ---
+
+const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
+  try {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (urlObj.pathname.startsWith('/api/')) {
+      await handleApi(req, res, urlObj);
+      return;
+    }
+
+    let relPath = urlObj.pathname === '/' ? '/index.html' : urlObj.pathname;
+    relPath = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+    const fullPath = path.resolve(PUBLIC_DIR, '.' + relPath);
+    if (!fullPath.startsWith(PUBLIC_DIR)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+      serveStaticFile(res, fullPath);
+      return;
+    }
+
+    const ext = path.extname(fullPath).toLowerCase();
+    const isAssetExt = ['.js', '.mjs', '.css', '.png', '.jpg', '.jpeg', '.webp', '.svg', '.ico', '.woff', '.woff2', '.map', '.json'].includes(ext);
+    if (isAssetExt) {
+      res.writeHead(404);
+      res.end('Not Found');
+      return;
+    }
+    serveStaticFile(res, path.join(PUBLIC_DIR, 'index.html'));
+  } catch (err) {
+    if (!res.headersSent) {
+      const status = Number(err?.status) || 500;
+      sendJson(res, status, { ok: false, error: err?.message || '服务器内部错误' });
+    } else {
+      try { res.end(); } catch {}
+    }
+  }
+});
+
+// Pre-warm Codex bridge connection (non-blocking so HTTP server comes up immediately)
+codexBridge.connect().then(async () => {
+  try {
+    const res = await codexBridge.listThreads({ limit: 80 });
+    const rawList = Array.isArray(res?.data) ? res.data : [];
+    const btwIds = loadBtwThreadIds();
+    const annCache = loadAnnotationsCache();
+    const batch = rawList
+      .filter((t) => t && t.id && !btwIds.has(t.id))
+      .map((t) => {
+        const ann = annCache[t.id] || {};
+        return {
+          threadId: t.id,
+          title: deriveThreadTitle(t, ann),
+          cwd: t.cwd || '',
+          body: String(t.preview || ''),
+          updatedAt: Math.max(toMs(t.recencyAt), toMs(t.updatedAt), toMs(t.createdAt)) || Date.now(),
+          archived: typeof ann.archived === 'boolean' ? ann.archived : Boolean(t.archived),
+          partial: true,
+        };
+      });
+    if (batch.length > 0) searchIndex.indexThreadsBatch(batch);
+  } catch {}
+}).catch((err) => {
+  console.warn(`[codex-lan] 初始连接 Codex app-server 失败（将在请求时或后台重试）: ${err?.message || err}`);
+});
+
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[codex-lan] 收到 ${signal}，正在优雅关闭...`);
+  clearInterval(heartbeatTimer);
+  for (const res of sseClients) {
+    try { res.end(); } catch {}
+  }
+  sseClients.clear();
+  try {
+    await new Promise((resolve) => server.close(() => resolve()));
+  } catch {}
+  try { searchIndex.close(); } catch {}
+  try { await codexBridge.shutdown(); } catch {}
+  process.exit(0);
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+server.listen(PORT, HOST, () => {
+  const addrs = getNetworkAddresses(PORT);
+  console.log(`[codex-lan v${APP_VERSION}] 服务已启动 -> ${addrs.localhost}`);
+  for (const l of addrs.lan) console.log(`[codex-lan] 局域网 Wi-Fi -> ${l.url}`);
+  for (const t of addrs.tailscale) console.log(`[codex-lan] Tailscale    -> ${t.url}`);
+});

@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Codex Web" />
+  <meta name="theme-color" content="#070d0f" />
+  <title>Codex Web</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="stylesheet" href="css/app.css" />
+  <link rel="stylesheet" href="css/spire-update-guard.css" />
+</head>
+<body>
+  <!-- PIN Lock Screen -->
+  <div id="lockScreen" class="lock-screen hidden">
+    <form id="loginForm" class="lock-card">
+      <img src="icon.svg" alt="Codex Web" class="lock-logo" />
+      <h1>Codex Web</h1>
+      <p>直连本机 OpenAI Codex 工作台（macOS / Linux）· 一次登录 1 年有效</p>
+      <input
+        id="pinInput"
+        class="lock-input"
+        type="password"
+        inputmode="numeric"
+        autocomplete="current-password"
+        placeholder="输入访问口令"
+        required
+      />
+      <button id="loginBtn" type="submit" class="btn btn-primary btn-full">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+        <span>解锁进入</span>
+      </button>
+      <div id="loginError" class="lock-error"></div>
+    </form>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="appShell" class="app-shell hidden">
+    <div id="mobileBackdrop" class="backdrop hidden"></div>
+
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-left">
+            <img src="icon.svg" alt="Codex Web" />
+            <span class="brand-title">Codex Web</span>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.0.0</button>
+          </div>
+          <div class="brand-right-actions">
+            <button id="globalSearchBtn" type="button" class="icon-btn sidebar-compact-btn" title="全局全文检索 (Cmd+K)" aria-label="全局检索"></button>
+            <button id="newSessionBtn" type="button" class="btn btn-primary btn-xs sidebar-new-btn" title="新建线程"></button>
+            <button id="closeSidebarBtn" type="button" class="icon-btn mobile-only" title="收起侧栏" aria-label="收起侧栏"></button>
+          </div>
+        </div>
+
+        <div class="search-box">
+          <span id="searchIconSlot"></span>
+          <input id="sidebarSearch" type="search" placeholder="筛选线程标题/项目，回车全局检索" autocomplete="off" />
+        </div>
+
+        <div id="sidebarControls" class="sidebar-controls-row">
+          <div class="group-toggle" data-sliding-tabs="1" role="group" aria-label="分组模式">
+            <button id="grpProjectBtn" type="button" class="active">按项目</button>
+            <button id="grpAllBtn" type="button">全部</button>
+          </div>
+          <div id="sidebarSortControl" class="sort-pill-wrap">
+            <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换线程排序方式">
+              <span id="sidebarSortLabel">置顶 + 最近活动</span>
+            </button>
+            <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="线程排序方式">
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="pinned_updated">置顶 + 最近活动</button>
+              <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="sidebarFilters" class="filter-chips-row">
+          <button type="button" class="filter-chip active" data-filter="all">全部</button>
+          <button type="button" class="filter-chip" data-filter="running" id="filterRunningChip">进行中</button>
+          <button type="button" class="filter-chip" data-filter="approval" id="filterApprovalChip">待审批</button>
+          <button type="button" class="filter-chip" data-filter="starred">星标</button>
+          <button type="button" class="filter-chip" data-filter="archived">已归档</button>
+        </div>
+      </div>
+
+      <div id="sidebarList" class="sidebar-scroll"></div>
+
+      <div class="sidebar-footer">
+        <div id="rateLimitPopover" class="quota-tips-popover hidden" role="dialog" aria-label="账号限额与用量详情"></div>
+        <div id="rateLimitMini" class="quota-mini" role="button" tabindex="0" aria-expanded="false" aria-controls="rateLimitPopover" title="点击展开账号 Rate Limits 与 Token 用量">
+          <div class="qm-loading">限额加载中...</div>
+        </div>
+        <div class="footer-btns">
+          <button id="openSettingsBtn" class="btn btn-ghost btn-sm" style="flex:1;"></button>
+          <button id="refreshSidebarBtn" class="icon-btn" title="刷新列表" aria-label="刷新列表"></button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center Stage -->
+    <main class="main-stage">
+      <header class="topbar">
+        <button id="openSidebarBtn" type="button" class="icon-btn mobile-only" title="线程列表" aria-label="打开线程列表"></button>
+        <div class="topbar-info">
+          <div id="stageTitle" class="topbar-title">Codex Web</div>
+          <div id="stageSub" class="topbar-sub">正在连接 Codex App Server...</div>
+        </div>
+        <div class="topbar-controls">
+          <button id="activeTasksPill" type="button" class="pill-badge live hidden" title="查看进行中与待审批线程"></button>
+          <button id="connModePill" type="button" class="pill-badge conn-mode-pill" title="点击查看 Codex 连接详情或重连">
+            <span class="dot"></span>
+            <span id="connModeLabel" class="conn-label">连接中</span>
+          </button>
+          <div id="sessionMoreWrap" class="session-more-wrap hidden">
+            <button id="sessionMoreBtn" type="button" class="icon-btn" aria-haspopup="menu" aria-expanded="false" title="线程更多操作" aria-label="线程更多操作"></button>
+            <div id="sessionMoreMenu" class="session-more-menu hidden" role="menu" aria-label="当前线程操作"></div>
+          </div>
+          <button id="toggleRightBtn" type="button" class="icon-btn" title="文件、工具、监视与旁路面板" aria-label="切换右侧面板"></button>
+        </div>
+      </header>
+
+      <!-- Real-time Approval & User-Input Action Cards Banner -->
+      <section id="approvalBanner" class="approval-banner hidden" aria-label="待审批与用户输入请求"></section>
+
+      <!-- Slim 1-Line Collapsible Plan Checklist Progress Bar -->
+      <section id="stepsBannerWrap" class="steps-banner-wrap hidden" aria-label="执行计划进度"></section>
+
+      <!-- In-Thread Search Bar (Cmd+Shift+F) -->
+      <div id="chatSearchBar" class="chat-search-bar hidden" role="search" aria-label="在当前线程中搜索">
+        <span id="chatSearchIconSlot"></span>
+        <input id="chatSearchInput" type="search" placeholder="在当前线程中搜索关键词..." autocomplete="off" />
+        <span id="chatSearchCount" class="chat-search-count">0 / 0</span>
+        <button id="chatSearchPrev" type="button" class="icon-btn btw-mini-btn" title="上一条匹配 (Shift+Enter)" aria-label="上一条匹配"></button>
+        <button id="chatSearchNext" type="button" class="icon-btn btw-mini-btn" title="下一条匹配 (Enter)" aria-label="下一条匹配"></button>
+        <button id="chatSearchClose" type="button" class="icon-btn btw-mini-btn" title="关闭搜索 (Esc)" aria-label="关闭搜索"></button>
+      </div>
+
+      <!-- Chat Canvas -->
+      <section id="chatScroll" class="chat-scroll">
+        <div id="chatInner" class="chat-inner"></div>
+      </section>
+
+      <button id="scrollBottomBtn" class="scroll-bottom-btn hidden" title="回到底部" aria-label="回到底部">
+        <span class="unread-dot hidden" id="scrollUnreadDot"></span>
+      </button>
+
+      <!-- Always-available Codex Composer -->
+      <footer id="composerWrap" class="composer-wrap">
+        <div class="composer-inner">
+          <div id="slashPopover" class="slash-popover hidden"></div>
+          <div id="skillPopover" class="workbench-popover hidden" role="dialog" aria-label="Codex 技能与 MCP 工具"></div>
+          <div id="tplPopover" class="workbench-popover hidden" role="dialog" aria-label="共享 Prompt 模板库"></div>
+          <div id="modelPopover" class="model-popover hidden" role="dialog" aria-label="选择模型与推理强度"></div>
+          <div id="sandboxPopover" class="model-popover codex-policy-popover hidden" role="dialog" aria-label="选择沙盒权限模式"></div>
+          <div id="approvalPopover" class="model-popover codex-policy-popover hidden" role="dialog" aria-label="选择审批策略"></div>
+
+          <div id="composerExtras" class="composer-extras collapsed">
+            <div class="composer-meta-row">
+              <button id="slashBtn" type="button" class="pill-badge" title="斜杠命令 (/fork /compact /revert /review)"></button>
+              <button id="skillBtn" type="button" class="pill-badge" title="选择本地 Codex Skills"></button>
+              <button id="tplBtn" type="button" class="pill-badge" title="打开共享 Prompt 模板库"></button>
+            </div>
+            <div id="quickCommandsRow" class="quick-phrases-row" aria-label="快捷指令"></div>
+          </div>
+
+          <div id="composerQuickBar" class="composer-quick-bar codex-quick-bar">
+            <div class="composer-quick-tools">
+              <input id="fileInput" type="file" multiple class="hidden" />
+              <input id="photoInput" type="file" accept="image/*" multiple class="hidden" />
+              <button id="composerExtrasBtn" type="button" class="icon-btn composer-bar-btn" aria-expanded="false" title="展开/收起指令、技能与模板" aria-label="展开快捷工具"></button>
+              <button id="photoBtn" type="button" class="icon-btn composer-bar-btn" title="相册或拍照发图" aria-label="上传图片"></button>
+              <button id="fileBtn" type="button" class="icon-btn composer-bar-btn" title="附加文件" aria-label="附加文件"></button>
+              <button id="btwOpenBtn" type="button" class="icon-btn composer-bar-btn btw-trigger-btn" title="打开本线程旁路提问 (BTW)" aria-label="旁路提问"></button>
+            </div>
+            <span class="composer-quick-sep" aria-hidden="true"></span>
+            <div class="codex-controls-scroll">
+              <button id="modelTierBtn" type="button" class="composer-model-trigger" aria-expanded="false" title="切换模型与推理强度"></button>
+              <button id="sandboxBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换沙盒隔离权限"></button>
+              <button id="approvalPolicyBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换命令与写入审批策略"></button>
+            </div>
+            <span id="ctxUsageBadge" class="composer-ctx-readout">0 tok</span>
+          </div>
+
+          <div id="queueStrip" class="queue-strip hidden" aria-live="polite"></div>
+          <div id="attachStrip" class="attach-strip hidden"></div>
+
+          <div class="composer-box">
+            <textarea
+              id="promptInput"
+              class="composer-textarea"
+              rows="1"
+              placeholder="输入编码指令，或键入 / 调用命令..."
+            ></textarea>
+            <button id="stopBtn" type="button" class="stop-btn hidden" title="中断当前执行 (Interrupt)" aria-label="停止执行"></button>
+            <button id="sendBtn" type="button" class="send-btn" title="发送指令" aria-label="发送"></button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Right Auxiliary Drawer (Workspace Files, Tools/Skills/MCP/Prompts, Inspector, BTW) -->
+    <aside id="rightPane" class="right-pane collapsed">
+      <div class="right-head">
+        <div class="seg-tabs seg-4" data-sliding-tabs="1" style="flex:1;">
+          <button id="rightTabFiles" class="seg-tab active"></button>
+          <button id="rightTabTools" class="seg-tab"></button>
+          <button id="rightTabInspector" class="seg-tab"></button>
+          <button id="rightTabBtw" class="seg-tab"></button>
+        </div>
+        <button id="closeRightBtn" class="icon-btn" title="关闭面板" aria-label="关闭右侧面板"></button>
+      </div>
+      <div id="rightBody" class="right-body"></div>
+      <div id="rightBtwComposer" class="right-btw-composer hidden">
+        <textarea
+          id="btwPanelInput"
+          class="btw-panel-textarea"
+          rows="1"
+          placeholder="输入旁路问题（不影响主线程上下文），回车即问..."
+        ></textarea>
+        <button id="btwPanelSendBtn" type="button" class="send-btn btw-panel-send" title="发送旁路提问" aria-label="发送旁路提问"></button>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal Container -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modalTitle">标题</h3>
+        <button id="modalCloseBtn" class="icon-btn" aria-label="关闭弹窗"></button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Full-screen Image Lightbox -->
+  <div id="lightboxOverlay" class="lightbox-overlay hidden">
+    <div class="lightbox-bar">
+      <a id="lightboxDownload" class="btn btn-ghost btn-sm" download>保存原图</a>
+      <button id="lightboxClose" class="icon-btn" title="关闭预览" aria-label="关闭预览"></button>
+    </div>
+    <img id="lightboxImg" alt="Preview" />
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="js/spire-update-guard.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
