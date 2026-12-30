@@ -342,11 +342,13 @@ run_doctor() {
     ok=0
   fi
 
-  # 2. codex CLI & version
+  # 2. codex CLI & version (0.180.0+ paginated history ready check)
   local codex_bin=""
+  local local_codex_semver=""
   if codex_bin="$(find_codex_bin)"; then
     local codex_ver
     codex_ver="$("$codex_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    local_codex_semver="$(printf '%s' "$codex_ver" | sed -nE 's/.*([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?).*/\1/p' | head -n 1)"
     echo "✓ codex CLI: ${codex_bin} (${codex_ver})"
 
     # 3. codex app-server availability
@@ -357,13 +359,22 @@ run_doctor() {
       ok=0
     fi
 
+    # 3b. Codex SQLite paginated history store check (0.180.0+)
+    local hist_db=""
+    hist_db="$(ls -1 "${CODEX_HOME_DIR}"/thread_history_*.sqlite 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -n "$hist_db" && -f "$hist_db" ]]; then
+      echo "✓ 分页历史库: ${hist_db}（零 RPC 后台 FTS5 与原生分页就绪）"
+    else
+      echo "○ 分页历史库: 未发现 ${CODEX_HOME_DIR}/thread_history_*.sqlite（旧版 Codex 将自动兼容回退）"
+    fi
+
     # 4. Shared daemon socket status (optional: stdio fallback works when offline)
     if ver_out="$("$codex_bin" app-server daemon version 2>/dev/null)"; then
       echo "✓ 共享 app-server daemon: 运行中 (${ver_out})"
     elif [[ -S "$DAEMON_SOCK" ]]; then
       echo "! 共享 app-server daemon: Socket 存在但响应异常 (${DAEMON_SOCK})，将回退独立 stdio 托管"
     else
-      echo "! 共享 app-server daemon: 未启动（将自动回退独立 stdio 托管；可选执行 codex-lan daemon start 开启多端共享）"
+      echo "○ 共享 app-server daemon: 未初始化/未运行（自动使用独立 stdio 托管模式；如需多端共享，可先执行 codex app-server daemon bootstrap 或 codex-lan daemon start）"
     fi
   else
     echo "✗ codex CLI: 未检测到（请安装并登录 OpenAI Codex CLI）"
@@ -434,15 +445,35 @@ run_doctor() {
   # 7. Tailscale status
   check_tailscale_status
 
-  # 8. Live health check (with --fix auto-restart if needed)
+  # 8. Live health check (with CLI version drift & RSS inspection + --fix auto-restart)
   local healthy=0
   local health_json=""
   if health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null)"; then
     healthy=1
+    local drift_info=""
+    drift_info="$("$NODE_BIN" -e '
+      try {
+        const h = JSON.parse(process.argv[1]);
+        const localVer = process.argv[2] || h.localCliVersion || "";
+        const connVer = h.connectedCliVersion || "";
+        const mismatch = Boolean(h.cliVersionMismatch || (localVer && connVer && localVer !== connVer));
+        const rss = h.childRssMb != null ? `${h.childRssMb}MB` : "unknown";
+        console.log(`${mismatch ? "MISMATCH" : "OK"}|${h.connectionMode || "unknown"}|${connVer || h.codexVersion || "unknown"}|${localVer || "unknown"}|${rss}`);
+      } catch {
+        console.log("PARSE_ERR||||");
+      }
+    ' "$health_json" "$local_codex_semver" 2>/dev/null || true)"
+    IFS='|' read -r drift_state conn_mode conn_ver local_ver child_rss <<< "$drift_info"
+    if [[ "$drift_state" == "MISMATCH" ]]; then
+      echo "! CLI 版本漂移: 在线子进程为 ${conn_ver}（模式=${conn_mode}, RSS=${child_rss}），本机 CLI 已升级至 ${local_ver}（建议重启或执行 codex-lan doctor --fix）"
+      needs_restart=1
+    elif [[ "$drift_state" == "OK" ]]; then
+      echo "✓ 运行态对齐: 模式=${conn_mode}, CLI=${conn_ver}, 子进程 RSS=${child_rss}"
+    fi
   fi
 
   if [[ "$fix_mode" == "1" && ( "$healthy" == "0" || "$needs_restart" == "1" ) ]]; then
-    echo "… 正在按最新守护配置重启服务并复核健康检查..."
+    echo "… 正在按最新守护配置与 CLI 版本重启服务并复核健康检查..."
     if restart_daemon_service "$port"; then
       health_json="$(curl -fsS --max-time 3 "http://127.0.0.1:${port}/api/health" 2>/dev/null || true)"
       healthy=1

@@ -1,4 +1,4 @@
-const CACHE = 'codex-lan-v1.4.0';
+const CACHE = 'codex-lan-v1.6.0';
 const SHELL = [
   './',
   './css/app.css',
@@ -9,6 +9,7 @@ const SHELL = [
   './js/spire-update-guard.js',
   './js/markdown.js',
   './js/local-link-runtime.js',
+  './js/qr-svg.js',
   './js/codex-render.js',
   './js/app.js',
   './icon.svg',

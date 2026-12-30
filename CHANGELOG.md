@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.6.0] - 2026-12-30
+
+### 性能根治、Codex 0.180.0 原生分页与移动端配对升级
+- **彻底解决 `codex app-server` 高 CPU / 内存占用**：后台 FTS5 索引与轮次时间戳改为只读直读 `thread_history_*.sqlite`（SQL 层自动跳过大图 base64 与超大输出）+ 桌面端活跃写入冷却防抖，彻底禁调后台全量 `thread/read(includeTurns: true)`；`thread/list` 默认启用 `useStateDbOnly: true`（旧版自动降级）。
+- **Codex 0.180.0 原生分页、共享 Daemon 直连与自愈**：`server/codex-bridge.mjs` 新增零依赖 RFC 6455 Unix Socket WebSocket 客户端直连共享 `codex app-server daemon`（彻底消除历史 proxy 握手超时回退问题）；`GET /api/threads/:id` 支持 `thread/turns/list` 与 `thread/items/list` 原生倒序分页与前端顶部无抖动「加载更早轮次」；新增 LRU 空闲线程 `thread/unsubscribe` 卸载、CLI 版本升级漂移检测与空闲平滑自愈重连、托管子进程 RSS 空闲保护。
+- **移动端扫码配对与缩略图桥接**：新增 `GET /api/mobile/pair-qr`（`aw-pair/v1`）与设置页纯本地 SVG 二维码弹窗、`POST /api/auth/login` 支持 `returnToken: true` + `Authorization: Bearer` 鉴权，以及 `/api/fs/raw`、`/api/fs/browse/*`、`/api/uploads/:name` `?thumb=<160..1440>` 缩略图桥接。
+- **前后端稳定性修复**：收敛前端 `thread_updated` 列表刷新风暴、修复流式终端输出遮蔽与推理对象渲染、完善审批响应校验与 BTW 并发/隐藏线程隔离、强化 `codex-lan doctor` 诊断；单测扩充至 17/17，离线缓存升级至 `codex-lan-v1.6.0`。
+
+## [1.5.0] - 2026-12-23
+
+### Codex CLI 0.179.0 对齐与体验升级
+- 补齐 `model/list` 自动分页缓存、全档推理强度与 `serviceTiers`（Fast/priority）透传、多桶 Rate Limits 实时展示、三段式「进行中」任务看板、侧栏智能活跃防跳排序、按会话未发草稿、全向触控板手势图片灯箱、桌面写锁冲突无损分叉与 128 MB 安全行排空。
+
 ## [1.4.0] - 2026-12-15
 
 ### 安全加固、性能跃升与新特性

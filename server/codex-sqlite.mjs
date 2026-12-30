@@ -8,6 +8,23 @@ const META_CACHE_TTL_MS = 1500;
 const ROLLOUT_CACHE_MAX = 40;
 const ROLLOUT_SYNC_MAX_BYTES = 2 * 1024 * 1024;
 const ROLLOUT_ASYNC_MAX_BYTES = 32 * 1024 * 1024;
+const ROLLOUT_LIGHTWEIGHT_MAX_BYTES = 4 * 1024 * 1024;
+const HISTORY_ITEM_MAX_JSON_BYTES = 200_000;
+const HISTORY_TEXT_MAX_CHARS = 240_000;
+const HISTORY_INDEXABLE_ITEM_TYPES = [
+  'userMessage',
+  'agentMessage',
+  'plan',
+  'reasoning',
+  'commandExecution',
+  'fileChange',
+  'webSearch',
+  'user_message',
+  'agent_message',
+  'command_execution',
+  'file_change',
+  'web_search',
+];
 
 let metaCache = {
   dbPath: '',
@@ -75,6 +92,31 @@ export function resolveCodexSqlitePath() {
     // Ignore directory read errors
   }
   return preferred;
+}
+
+export function resolveCodexThreadHistoryPath(opts = {}) {
+  if (opts?.historyDbPath) {
+    return path.resolve(opts.historyDbPath);
+  }
+  if (process.env.CODEX_THREAD_HISTORY_SQLITE_PATH) {
+    return path.resolve(process.env.CODEX_THREAD_HISTORY_SQLITE_PATH);
+  }
+  const home = opts?.codexHome ? path.resolve(opts.codexHome) : resolveCodexHome();
+  try {
+    if (fs.existsSync(home)) {
+      const candidates = fs.readdirSync(home)
+        .map((name) => {
+          const m = name.match(/^thread_history_(\d+)\.sqlite$/);
+          return m ? { name, ver: Number(m[1]), full: path.join(home, name) } : null;
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.ver - a.ver);
+      if (candidates.length > 0) return candidates[0].full;
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+  return path.join(home, 'thread_history_1.sqlite');
 }
 
 function getFileSignature(dbPath) {
@@ -204,6 +246,7 @@ export function readThreadMetaMap(opts = {}) {
       'agent_nickname',
       'agent_role',
       'rollout_path',
+      'history_mode',
     ].filter((c) => cols.has(c));
 
     const rows = db.prepare(`SELECT ${wanted.join(', ')} FROM threads`).all();
@@ -232,6 +275,7 @@ export function readThreadMetaMap(opts = {}) {
         agentNickname: typeof row.agent_nickname === 'string' ? row.agent_nickname : '',
         agentRole: typeof row.agent_role === 'string' ? row.agent_role : '',
         rolloutPath: typeof row.rollout_path === 'string' ? row.rollout_path : '',
+        historyMode: typeof row.history_mode === 'string' ? row.history_mode : '',
       });
     }
 
@@ -459,6 +503,286 @@ export function readSpawnEdges(threadId, opts = {}) {
   }
 }
 
+function extractContentPartsText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts = [];
+  for (const part of content) {
+    if (!part) continue;
+    if (typeof part === 'string') {
+      parts.push(part);
+    } else if ((part.type === 'text' || part.type === 'input_text' || part.type === 'output_text') && typeof part.text === 'string') {
+      parts.push(part.text);
+    } else if (part.type === 'skill' && part.name) {
+      parts.push(`$${part.name}`);
+    } else if (part.type === 'mention' && part.name) {
+      parts.push(`@${part.name}`);
+    } else if (part.type === 'localImage' && part.path) {
+      parts.push(path.basename(part.path));
+    }
+  }
+  return parts.join('\n');
+}
+
+function extractHistoryItemText(item, fallbackType = '') {
+  if (!item || typeof item !== 'object') return '';
+  const t = String(item.type || item.kind || fallbackType || '');
+  if (t === 'userMessage' || t === 'user_message' || t === 'user') {
+    return extractContentPartsText(item.content ?? item.text ?? '');
+  }
+  if (t === 'agentMessage' || t === 'agent_message' || t === 'assistant' || t === 'assistantMessage') {
+    if (typeof item.text === 'string') return item.text;
+    return extractContentPartsText(item.content ?? '');
+  }
+  if (t === 'plan') {
+    return typeof item.text === 'string' ? item.text : '';
+  }
+  if (t === 'reasoning') {
+    const summary = Array.isArray(item.summary)
+      ? item.summary.map((s) => (typeof s === 'string' ? s : (s?.text || ''))).filter(Boolean).join('\n')
+      : (typeof item.summary === 'string' ? item.summary : '');
+    const content = Array.isArray(item.content)
+      ? item.content.map((s) => (typeof s === 'string' ? s : (s?.text || ''))).filter(Boolean).join('\n')
+      : (typeof item.content === 'string' ? item.content : '');
+    return [summary, content].filter(Boolean).join('\n');
+  }
+  if (t === 'commandExecution' || t === 'command_execution' || t === 'command') {
+    const cmd = Array.isArray(item.command) ? item.command.join(' ') : String(item.command || '');
+    const rawOut = typeof item.aggregatedOutput === 'string'
+      ? item.aggregatedOutput
+      : (typeof item.aggregated_output === 'string' ? item.aggregated_output : (typeof item.output === 'string' ? item.output : ''));
+    const out = rawOut ? rawOut.slice(0, 2000) : '';
+    return [cmd, out].filter(Boolean).join('\n');
+  }
+  if (t === 'fileChange' || t === 'file_change') {
+    const changes = Array.isArray(item.changes) ? item.changes : [];
+    return changes
+      .map((c) => `${c?.path || ''} ${typeof c?.diff === 'string' ? c.diff.slice(0, 800) : ''}`.trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (t === 'webSearch' || t === 'web_search') {
+    return String(item.query || '');
+  }
+  if (typeof item.text === 'string') return item.text;
+  return '';
+}
+
+async function readSmallRolloutTextFallback(rolloutPath, { maxBytes = ROLLOUT_LIGHTWEIGHT_MAX_BYTES, maxChars = HISTORY_TEXT_MAX_CHARS } = {}) {
+  if (!rolloutPath || typeof rolloutPath !== 'string') return '';
+  let st;
+  try {
+    st = await fs.promises.stat(rolloutPath);
+  } catch {
+    return '';
+  }
+  if (!st.isFile() || st.size <= 0 || st.size >= maxBytes) return '';
+
+  const chunks = [];
+  let totalChars = 0;
+  let stream = null;
+  try {
+    stream = fs.createReadStream(rolloutPath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of rl) {
+      if (!line || line.length > HISTORY_ITEM_MAX_JSON_BYTES) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const p = obj?.payload;
+      if (!p || typeof p !== 'object') continue;
+      let txt = '';
+      if (obj.type === 'event_msg') {
+        if (p.type === 'user_message' && typeof p.message === 'string') {
+          txt = p.message;
+        } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+          txt = p.message;
+        } else if (p.type === 'agent_reasoning' && typeof p.text === 'string') {
+          txt = p.text;
+        }
+      } else if (obj.type === 'response_item') {
+        if (p.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
+          txt = extractContentPartsText(p.content);
+        } else if (p.type === 'reasoning') {
+          txt = extractHistoryItemText(p, 'reasoning');
+        }
+      } else if (p.item && typeof p.item === 'object') {
+        txt = extractHistoryItemText(p.item);
+      }
+      const clean = String(txt || '').trim();
+      if (!clean) continue;
+      const remain = maxChars - totalChars;
+      if (remain <= 0) break;
+      const piece = clean.length > remain ? clean.slice(0, remain) : clean;
+      chunks.push(piece);
+      totalChars += piece.length + 1;
+      if (totalChars >= maxChars) break;
+    }
+  } catch {
+    // Non-fatal fallback error
+  } finally {
+    if (stream && !stream.destroyed) {
+      try { stream.destroy(); } catch {}
+    }
+  }
+  const joined = chunks.join('\n').trim();
+  return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
+}
+
+/**
+ * Zero-RPC FTS5 text extraction: reads persisted thread_items directly from
+ * ~/.codex/thread_history_*.sqlite with SQL-level item_type & length(item_json) filtering
+ * (skipping huge base64 images & oversized outputs). Falls back ONLY to streaming
+ * rollout JSONL files strictly smaller than 4 MB when SQLite history is absent.
+ */
+export async function readThreadHistoryText(threadId, opts = {}) {
+  const tid = String(threadId || '').trim();
+  if (!tid) return '';
+
+  const maxChars = Math.max(1024, Number(opts.maxChars || HISTORY_TEXT_MAX_CHARS));
+  const maxItemBytes = Math.max(1024, Number(opts.maxItemBytes || HISTORY_ITEM_MAX_JSON_BYTES));
+  const historyDbPath = resolveCodexThreadHistoryPath(opts);
+
+  const db = openReadOnlyDb(historyDbPath);
+  let foundInSqlite = false;
+  if (db) {
+    try {
+      if (tableExists(db, 'thread_items')) {
+        const cols = getTableColumns(db, 'thread_items');
+        if (cols.has('thread_id') && cols.has('item_json')) {
+          const hasItemType = cols.has('item_type');
+          const orderParts = [];
+          if (cols.has('rollout_ordinal')) orderParts.push('rollout_ordinal ASC');
+          if (cols.has('created_at_ms')) orderParts.push('created_at_ms ASC');
+          const orderSql = orderParts.length > 0 ? `ORDER BY ${orderParts.join(', ')}` : '';
+          const typePlaceholders = HISTORY_INDEXABLE_ITEM_TYPES.map(() => '?').join(', ');
+          const whereTypeSql = hasItemType ? `AND item_type IN (${typePlaceholders})` : '';
+          const selectCols = hasItemType ? 'item_type, item_json' : "'' AS item_type, item_json";
+          const sql = `
+            SELECT ${selectCols}
+            FROM thread_items
+            WHERE thread_id = ?
+              ${whereTypeSql}
+              AND item_json IS NOT NULL
+              AND length(item_json) <= ?
+            ${orderSql}
+          `;
+          const params = hasItemType
+            ? [tid, ...HISTORY_INDEXABLE_ITEM_TYPES, maxItemBytes]
+            : [tid, maxItemBytes];
+          const rows = db.prepare(sql).all(...params);
+          if (rows.length > 0) {
+            foundInSqlite = true;
+            const chunks = [];
+            let totalChars = 0;
+            for (const row of rows) {
+              if (!row?.item_json) continue;
+              let parsed;
+              try {
+                parsed = JSON.parse(String(row.item_json));
+              } catch {
+                continue;
+              }
+              const txt = extractHistoryItemText(parsed, row.item_type).trim();
+              if (!txt) continue;
+              const remain = maxChars - totalChars;
+              if (remain <= 0) break;
+              const piece = txt.length > remain ? txt.slice(0, remain) : txt;
+              chunks.push(piece);
+              totalChars += piece.length + 1;
+              if (totalChars >= maxChars) break;
+            }
+            const joined = chunks.join('\n').trim();
+            return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
+          }
+          // Check if the thread exists in thread_turns or thread_items at all (e.g., all items were non-text/oversized)
+          if (tableExists(db, 'thread_turns')) {
+            const existsRow = db
+              .prepare('SELECT 1 AS ok FROM thread_turns WHERE thread_id = ? LIMIT 1')
+              .get(tid);
+            if (existsRow?.ok) foundInSqlite = true;
+          }
+        }
+      }
+    } catch {
+      // Fall through to small-rollout fallback
+    } finally {
+      try { db.close(); } catch {}
+    }
+  }
+
+  if (foundInSqlite) return '';
+
+  // Lightweight streaming fallback ONLY for small (< 4 MB) rollout JSONL files
+  const rolloutPath = opts.rolloutPath || readThreadMeta(tid, opts)?.rolloutPath || '';
+  if (!rolloutPath) return '';
+  return readSmallRolloutTextFallback(rolloutPath, {
+    maxBytes: Number(opts.rolloutMaxBytes || ROLLOUT_LIGHTWEIGHT_MAX_BYTES),
+    maxChars,
+  });
+}
+
+/**
+ * Fast millisecond-level per-turn timestamp lookup directly from ~/.codex/thread_history_*.sqlite
+ * (`thread_turns`), falling back to small-rollout (< 4 MB) streaming parse only if missing.
+ */
+export async function readThreadTurnTimestamps(threadId, opts = {}) {
+  const tid = String(threadId || '').trim();
+  if (!tid) return new Map();
+
+  const historyDbPath = resolveCodexThreadHistoryPath(opts);
+  const db = openReadOnlyDb(historyDbPath);
+  if (db) {
+    try {
+      if (tableExists(db, 'thread_turns')) {
+        const cols = getTableColumns(db, 'thread_turns');
+        if (cols.has('thread_id') && cols.has('turn_id')) {
+          const wanted = ['turn_id', 'started_at', 'completed_at', 'started_at_ms', 'completed_at_ms', 'duration_ms']
+            .filter((c) => cols.has(c));
+          const orderSql = cols.has('rollout_ordinal') ? 'ORDER BY rollout_ordinal ASC' : '';
+          const rows = db
+            .prepare(`SELECT ${wanted.join(', ')} FROM thread_turns WHERE thread_id = ? ${orderSql}`)
+            .all(tid);
+          if (rows.length > 0) {
+            const map = new Map();
+            for (const row of rows) {
+              const turnId = String(row?.turn_id || '').trim();
+              if (!turnId) continue;
+              const startedAtMs = Math.max(toMs(row.started_at_ms), toMs(row.started_at));
+              const completedAtMs = Math.max(toMs(row.completed_at_ms), toMs(row.completed_at));
+              const durationMs = Number.isFinite(Number(row.duration_ms)) && Number(row.duration_ms) >= 0
+                ? Number(row.duration_ms)
+                : (startedAtMs > 0 && completedAtMs >= startedAtMs ? completedAtMs - startedAtMs : null);
+              map.set(turnId, {
+                startedAt: startedAtMs > 0 ? new Date(startedAtMs).toISOString() : '',
+                completedAt: completedAtMs > 0 ? new Date(completedAtMs).toISOString() : '',
+                startedAtMs,
+                completedAtMs,
+                ...(durationMs !== null ? { durationMs } : {}),
+              });
+            }
+            return map;
+          }
+        }
+      }
+    } catch {
+      // Fall through to small-rollout fallback
+    } finally {
+      try { db.close(); } catch {}
+    }
+  }
+
+  if (opts.skipRolloutFallback) return new Map();
+  const rolloutPath = opts.rolloutPath || readThreadMeta(tid, opts)?.rolloutPath || '';
+  if (!rolloutPath) return new Map();
+  return readRolloutTurnTimestampsAsync(rolloutPath, {
+    maxBytes: Number(opts.rolloutMaxBytes || ROLLOUT_LIGHTWEIGHT_MAX_BYTES),
+  });
+}
+
 function consumeRolloutLine(line, map) {
   if (!line || !line.includes('turn_id')) return;
   let obj;
@@ -499,15 +823,16 @@ function storeRolloutCache(rolloutPath, mtimeMs, map) {
  * Non-blocking streaming parser for Codex rollout JSONL timestamps so large
  * (up to 32 MB) rollout files never block the Node.js event loop.
  */
-export async function readRolloutTurnTimestampsAsync(rolloutPath) {
+export async function readRolloutTurnTimestampsAsync(rolloutPath, opts = {}) {
   if (!rolloutPath || typeof rolloutPath !== 'string') return new Map();
+  const maxBytes = Number(opts?.maxBytes || ROLLOUT_ASYNC_MAX_BYTES);
   let st;
   try {
     st = await fs.promises.stat(rolloutPath);
   } catch {
     return new Map();
   }
-  if (!st.isFile() || st.size > ROLLOUT_ASYNC_MAX_BYTES) return new Map();
+  if (!st.isFile() || st.size > maxBytes) return new Map();
 
   const cached = rolloutTsCache.get(rolloutPath);
   if (cached && cached.mtimeMs === st.mtimeMs) {
@@ -568,19 +893,24 @@ export function readRolloutTurnTimestamps(rolloutPath) {
 }
 
 /**
- * Lightweight 3s read-only poll watching ~/.codex/state_5.sqlite (+ WAL) for
- * threads created, updated, or deleted by Desktop Codex App or CLI.
+ * Hybrid fs.watch (debounced 250ms) + lightweight fallback poll watching
+ * ~/.codex/state_5.sqlite (+ WAL) for threads created, renamed, archived,
+ * updated, or deleted by Desktop Codex App or CLI.
  */
 export function createCodexSqliteWatcher(onChange, opts = {}) {
-  const intervalMs = Math.max(1000, Number(opts.intervalMs || 3000));
+  const intervalMs = Math.max(1000, Number(opts.intervalMs || 2500));
+  const debounceMs = Math.max(80, Number(opts.debounceMs || 250));
   const dbPath = opts.dbPath || resolveCodexSqlitePath();
+  const dbBase = path.basename(dbPath);
   let stopped = false;
   let lastSig = '';
   let lastCount = -1;
   let lastMaxUpdatedMs = -1;
   let lastTopDigest = '';
-  let lastTopMap = new Map(); // id -> ts
+  let lastTopMap = new Map(); // id -> sig
   let initialized = false;
+  let fsWatcher = null;
+  let debounceTimer = null;
 
   const querySnapshot = () => {
     const db = openReadOnlyDb(dbPath);
@@ -591,6 +921,11 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
       if (!cols.has('id')) return null;
 
       const tsExpr = buildNormalizedTsExpr(cols);
+      const archivedExpr = cols.has('archived') ? 'COALESCE(archived, 0)' : '0';
+      const titleExpr = cols.has('name') && cols.has('title')
+        ? "COALESCE(name, title, '')"
+        : (cols.has('name') ? "COALESCE(name, '')" : (cols.has('title') ? "COALESCE(title, '')" : "''"));
+      const tokExpr = cols.has('tokens_used') ? 'COALESCE(tokens_used, 0)' : '0';
 
       const agg = db
         .prepare(`SELECT COUNT(*) AS cnt, COALESCE(MAX(${tsExpr}), 0) AS max_ts FROM threads`)
@@ -599,7 +934,7 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
       const maxUpdatedMs = Number(agg?.max_ts || 0);
 
       const topRows = db
-        .prepare(`SELECT id, ${tsExpr} AS ts FROM threads ORDER BY ts DESC, id ASC LIMIT 50`)
+        .prepare(`SELECT id, ${tsExpr} AS ts, ${archivedExpr} AS arch, ${titleExpr} AS lbl, ${tokExpr} AS tok FROM threads ORDER BY ts DESC, id ASC LIMIT 60`)
         .all();
       const topMap = new Map();
       const digestParts = [];
@@ -607,16 +942,20 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
         const id = String(r.id || '').trim();
         if (!id) continue;
         const ts = Number(r.ts || 0);
-        topMap.set(id, ts);
-        digestParts.push(`${id}:${ts}`);
+        const arch = r.arch ? 1 : 0;
+        const lbl = String(r.lbl || '').slice(0, 80);
+        const tok = Number(r.tok || 0);
+        const rowSig = `${ts}:${arch}:${tok}:${lbl}`;
+        topMap.set(id, rowSig);
+        digestParts.push(`${id}=${rowSig}`);
       }
       const topDigest = digestParts.join('|');
 
       let changedIds = [];
       if (initialized) {
         const changedSet = new Set();
-        for (const [id, ts] of topMap.entries()) {
-          if (!lastTopMap.has(id) || lastTopMap.get(id) !== ts) {
+        for (const [id, rowSig] of topMap.entries()) {
+          if (!lastTopMap.has(id) || lastTopMap.get(id) !== rowSig) {
             changedSet.add(id);
           }
         }
@@ -678,10 +1017,47 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
     }
   };
 
+  const scheduleCheck = () => {
+    if (stopped) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      checkNow();
+    }, debounceMs);
+    if (typeof debounceTimer.unref === 'function') {
+      debounceTimer.unref();
+    }
+  };
+
+  const startFsWatch = () => {
+    if (stopped || fsWatcher || opts.useFsWatch === false) return;
+    const watchDir = path.dirname(dbPath);
+    try {
+      if (!fs.existsSync(watchDir)) return;
+      fsWatcher = fs.watch(watchDir, { persistent: false }, (_eventType, filename) => {
+        if (stopped) return;
+        const name = String(filename || '');
+        if (!name || name === dbBase || name.startsWith(`${dbBase}-`) || /^state_\d+\.sqlite/.test(name)) {
+          scheduleCheck();
+        }
+      });
+      fsWatcher.on('error', () => {
+        try { fsWatcher?.close(); } catch {}
+        fsWatcher = null;
+      });
+    } catch {
+      fsWatcher = null;
+    }
+  };
+
   // Establish initial baseline immediately (silent, does not emit change)
   checkNow();
+  startFsWatch();
 
-  const timer = setInterval(checkNow, intervalMs);
+  const timer = setInterval(() => {
+    if (!fsWatcher && !stopped) startFsWatch();
+    checkNow();
+  }, intervalMs);
   if (typeof timer.unref === 'function') {
     timer.unref();
   }
@@ -690,6 +1066,14 @@ export function createCodexSqliteWatcher(onChange, opts = {}) {
     stop() {
       stopped = true;
       clearInterval(timer);
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (fsWatcher) {
+        try { fsWatcher.close(); } catch {}
+        fsWatcher = null;
+      }
     },
     checkNow,
     dbPath,

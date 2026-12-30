@@ -65,10 +65,10 @@ function extractUserInputText(content) {
 function extractItemText(item) {
   if (!item || typeof item !== 'object') return '';
   const t = item.type || item.kind || '';
-  if (t === 'userMessage' || t === 'user') {
+  if (t === 'userMessage' || t === 'user_message' || t === 'user') {
     return extractUserInputText(item.content ?? item.text ?? '');
   }
-  if (t === 'agentMessage' || t === 'assistant' || t === 'assistantMessage') {
+  if (t === 'agentMessage' || t === 'agent_message' || t === 'assistant' || t === 'assistantMessage') {
     if (typeof item.text === 'string') return item.text;
     if (Array.isArray(item.content)) return extractUserInputText(item.content);
     return '';
@@ -81,19 +81,22 @@ function extractItemText(item) {
     const content = Array.isArray(item.content) ? item.content.join('\n') : (typeof item.content === 'string' ? item.content : '');
     return [summary, content].filter(Boolean).join('\n');
   }
-  if (t === 'commandExecution' || t === 'command') {
+  if (t === 'commandExecution' || t === 'command_execution' || t === 'command') {
     const cmd = Array.isArray(item.command) ? item.command.join(' ') : String(item.command || '');
-    const out = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput.slice(0, 2000) : '';
+    const rawOut = typeof item.aggregatedOutput === 'string'
+      ? item.aggregatedOutput
+      : (typeof item.aggregated_output === 'string' ? item.aggregated_output : (typeof item.output === 'string' ? item.output : ''));
+    const out = rawOut ? rawOut.slice(0, 2000) : '';
     return [cmd, out].filter(Boolean).join('\n');
   }
-  if (t === 'fileChange') {
+  if (t === 'fileChange' || t === 'file_change') {
     const changes = Array.isArray(item.changes) ? item.changes : [];
     return changes.map((c) => `${c.path || ''} ${typeof c.diff === 'string' ? c.diff.slice(0, 800) : ''}`).join('\n');
   }
-  if (t === 'mcpToolCall' || t === 'dynamicToolCall') {
+  if (t === 'mcpToolCall' || t === 'mcp_tool_call' || t === 'dynamicToolCall' || t === 'dynamic_tool_call') {
     return [item.server, item.tool, typeof item.result === 'string' ? item.result.slice(0, 800) : ''].filter(Boolean).join(' ');
   }
-  if (t === 'webSearch') {
+  if (t === 'webSearch' || t === 'web_search') {
     return String(item.query || '');
   }
   if (typeof item.text === 'string') return item.text;
@@ -127,7 +130,11 @@ export function extractThreadSearchText(thread) {
 function buildFallbackSnippet(text, query, maxLen = 140) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  const tokens = String(query || '').trim().split(/\s+/).filter(Boolean);
+  const tokens = String(query || '')
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.replace(/"/g, '').trim())
+    .filter(Boolean);
   const lower = clean.toLowerCase();
   let hitIdx = -1;
   let hitLen = 0;
@@ -161,7 +168,8 @@ function sanitizeFtsTrigramQuery(rawQuery) {
     .trim()
     .split(/\s+/)
     .map((t) => t.replace(/"/g, '').trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 16);
   if (tokens.length === 0) return { ftsQuery: '', tokens: [], canUseTrigram: false };
   const canUseTrigram = tokens.every((t) => [...t].length >= 3);
   const ftsQuery = tokens.map((t) => `"${t}"`).join(' ');

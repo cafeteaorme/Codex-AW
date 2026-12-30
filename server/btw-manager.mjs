@@ -373,10 +373,29 @@ export class BtwManager extends EventEmitter {
     let mainThreadObj = null;
 
     try {
-      const readRes = await this.bridge.readThread(mainThreadId, { includeTurns: true });
-      mainThreadObj = readRes?.thread || null;
+      const metaRes = await this.bridge.readThread(mainThreadId, { includeTurns: false });
+      mainThreadObj = metaRes?.thread || null;
       if (!resolvedCwd && mainThreadObj?.cwd) {
         resolvedCwd = mainThreadObj.cwd;
+      }
+      if (mainThreadObj && typeof this.bridge.listThreadTurns === 'function') {
+        try {
+          const turnsRes = await this.bridge.listThreadTurns(mainThreadId, {
+            limit: 6,
+            sortDirection: 'desc',
+            itemsView: 'full',
+          });
+          if (Array.isArray(turnsRes?.data) && turnsRes.data.length > 0) {
+            mainThreadObj = { ...mainThreadObj, turns: [...turnsRes.data].reverse() };
+          }
+        } catch {
+          // Fallback to legacy full read only when paginated turns API is unavailable
+          const fullRes = await this.bridge.readThread(mainThreadId, { includeTurns: true }).catch(() => null);
+          if (fullRes?.thread) mainThreadObj = fullRes.thread;
+        }
+      } else if (mainThreadObj && (!Array.isArray(mainThreadObj.turns) || mainThreadObj.turns.length === 0)) {
+        const fullRes = await this.bridge.readThread(mainThreadId, { includeTurns: true }).catch(() => null);
+        if (fullRes?.thread) mainThreadObj = fullRes.thread;
       }
     } catch {
       // Main thread might be newly created or not yet persisted; fallback cleanly
@@ -386,6 +405,8 @@ export class BtwManager extends EventEmitter {
     }
 
     if (store.btwCodexThreadId) {
+      this.bridge.markHiddenThread?.(store.btwCodexThreadId);
+      recordBtwThreadId(store.btwCodexThreadId);
       try {
         await this.bridge.resumeThread(store.btwCodexThreadId, {
           cwd: resolvedCwd,
@@ -393,7 +414,6 @@ export class BtwManager extends EventEmitter {
           sandbox: 'read-only',
           approvalPolicy: 'never',
         });
-        recordBtwThreadId(store.btwCodexThreadId);
         return { btwCodexThreadId: store.btwCodexThreadId, cwd: resolvedCwd, isNew: false };
       } catch {
         // Dedicated BTW thread was evicted or deleted — spin up a fresh hidden thread below
@@ -655,6 +675,7 @@ export class BtwManager extends EventEmitter {
     deleteBtwStore(mid);
     if (hiddenId) {
       try {
+        await this.bridge.unsubscribeThread?.(hiddenId).catch(() => {});
         await this.bridge.deleteThread(hiddenId);
         removeBtwThreadId(hiddenId);
       } catch {

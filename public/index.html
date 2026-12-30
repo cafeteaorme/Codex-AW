@@ -52,7 +52,7 @@
               <span class="brand-title">Codex AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.4.0</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.6.0</button>
           </div>
           <div class="brand-right-actions">
             <button id="globalSearchBtn" type="button" class="icon-btn sidebar-compact-btn" title="全局全文检索 (Cmd+K)" aria-label="全局检索"></button>
@@ -73,10 +73,10 @@
           </div>
           <div id="sidebarSortControl" class="sort-pill-wrap">
             <button id="sidebarSortBtn" type="button" class="sort-pill-btn" aria-haspopup="listbox" aria-expanded="false" title="切换线程排序方式">
-              <span id="sidebarSortLabel">置顶 + 活跃优先</span>
+              <span id="sidebarSortLabel">智能活跃（推荐）</span>
             </button>
             <div id="sidebarSortMenu" class="sort-popover hidden" role="listbox" aria-label="线程排序方式">
-              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">置顶 + 活跃优先</button>
+              <button type="button" class="sort-opt-btn active" role="option" aria-selected="true" data-sort-val="active_pinned_updated">智能活跃（推荐）</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="pinned_updated">置顶 + 最近活动</button>
               <button type="button" class="sort-opt-btn" role="option" aria-selected="false" data-sort-val="updated">纯最近活动</button>
             </div>
@@ -137,6 +137,9 @@
         </div>
       </header>
 
+      <!-- Reconnect / Disconnect Alert Strip -->
+      <div id="connAlertBanner" class="conn-alert-banner hidden" role="status" aria-live="polite"></div>
+
       <!-- Real-time Approval & User-Input Action Cards Banner -->
       <section id="approvalBanner" class="approval-banner hidden" aria-label="待审批与用户输入请求"></section>
 
@@ -147,6 +150,7 @@
       <div id="chatSearchBar" class="chat-search-bar hidden" role="search" aria-label="在当前线程中搜索">
         <span id="chatSearchIconSlot"></span>
         <input id="chatSearchInput" type="search" placeholder="在当前线程中搜索关键词..." autocomplete="off" />
+        <button id="chatSearchLoadAllBtn" type="button" class="btn btn-ghost btn-xs chat-search-load-all hidden" data-action="search-load-all-turns" title="加载当前线程全部历史轮次以完整检索">加载全部历史</button>
         <span id="chatSearchCount" class="chat-search-count">0 / 0</span>
         <button id="chatSearchPrev" type="button" class="icon-btn btw-mini-btn" title="上一条匹配 (Shift+Enter)" aria-label="上一条匹配"></button>
         <button id="chatSearchNext" type="button" class="icon-btn btw-mini-btn" title="下一条匹配 (Enter)" aria-label="下一条匹配"></button>
@@ -266,13 +270,25 @@
     </div>
   </div>
 
-  <!-- Full-screen Image Lightbox -->
-  <div id="lightboxOverlay" class="lightbox-overlay hidden">
+  <!-- Full-screen Image Lightbox (GPU Pan + Apple Trackpad Native Gestures) -->
+  <div id="lightboxOverlay" class="lightbox-overlay hidden" role="dialog" aria-modal="true" aria-label="图片缩放预览">
     <div class="lightbox-bar">
+      <div class="lightbox-zoom-group" role="group" aria-label="缩放控制">
+        <button id="lightboxZoomOut" type="button" class="icon-btn lightbox-tool-btn" title="缩小 (-)" aria-label="缩小">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button id="lightboxZoomReset" type="button" class="btn btn-ghost btn-sm lightbox-zoom-readout" title="重置缩放 (0)" aria-label="重置缩放">100%</button>
+        <button id="lightboxZoomIn" type="button" class="icon-btn lightbox-tool-btn" title="放大 (+)" aria-label="放大">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+      </div>
       <a id="lightboxDownload" class="btn btn-ghost btn-sm" download>保存原图</a>
-      <button id="lightboxClose" class="icon-btn" title="关闭预览" aria-label="关闭预览"></button>
+      <button id="lightboxClose" type="button" class="icon-btn lightbox-tool-btn" title="关闭预览 (Esc)" aria-label="关闭预览"></button>
     </div>
-    <img id="lightboxImg" alt="Preview" />
+    <div id="lightboxStage" class="lightbox-stage">
+      <img id="lightboxImg" alt="Preview" draggable="false" />
+    </div>
+    <div class="lightbox-hint">双指捏合或 +/- 缩放 · 放大后拖拽或双指平移 · 双击切换 1x/2.25x · 0 还原</div>
   </div>
 
   <div id="toast" class="toast hidden"></div>

@@ -274,6 +274,7 @@ export function initConfig(initialPin = null) {
       defaultCwd,
       defaultModel: '',
       defaultEffort: 'medium',
+      defaultServiceTier: '',
       defaultSandbox: 'workspace-write',
       defaultApprovalPolicy: 'on-request',
       runningSendPolicy: 'steer',
@@ -392,6 +393,7 @@ export function getPublicConfig() {
     defaultCwd: cfg.defaultCwd,
     defaultModel: cfg.defaultModel || '',
     defaultEffort: cfg.defaultEffort || 'medium',
+    defaultServiceTier: cfg.defaultServiceTier || '',
     defaultSandbox: cfg.defaultSandbox || 'workspace-write',
     defaultApprovalPolicy: cfg.defaultApprovalPolicy || 'on-request',
     runningSendPolicy: ['steer', 'queue', 'interrupt'].includes(cfg.runningSendPolicy)
@@ -487,6 +489,7 @@ export function upsertAnnotation(threadId, patch, opts = {}) {
   }
   if (typeof patch.model === 'string') next.model = patch.model;
   if (typeof patch.effort === 'string') next.effort = patch.effort;
+  if (typeof patch.serviceTier === 'string') next.serviceTier = patch.serviceTier;
   if (typeof patch.sandbox === 'string') next.sandbox = patch.sandbox;
   if (typeof patch.approvalPolicy === 'string') next.approvalPolicy = patch.approvalPolicy;
   next.updatedAt = new Date().toISOString();
@@ -743,8 +746,10 @@ export async function verifyLoginAsync(pin, ip, userAgent) {
 }
 
 export function validateSessionToken(token) {
-  if (!token) return null;
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  if (!token || typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  const tokenHash = crypto.createHash('sha256').update(trimmed).digest('hex');
   const sessions = loadAuthSessions();
   const found = sessions.find((s) => s.tokenHash === tokenHash);
   if (!found) return null;
@@ -795,8 +800,9 @@ export function getNetworkAddresses(port) {
   for (const [name, addrs] of Object.entries(nets)) {
     for (const addr of addrs || []) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (/^169\.254\./.test(addr.address)) continue;
       const url = `http://${addr.address}:${port}/`;
-      if (addr.address.startsWith('100.') || /utun/i.test(name)) {
+      if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr.address) || /utun/i.test(name)) {
         tailscale.push({ iface: name, ip: addr.address, url });
       } else {
         lan.push({ iface: name, ip: addr.address, url });
@@ -807,5 +813,63 @@ export function getNetworkAddresses(port) {
     localhost: `http://127.0.0.1:${port}/`,
     lan,
     tailscale,
+  };
+}
+
+export function issueMobilePairingPayload({ port = DEFAULT_PORT, ip = 'qr-pair', workstationName = '' } = {}) {
+  const now = Date.now();
+  const token = crypto.randomBytes(32).toString('hex');
+  const id = crypto.randomBytes(8).toString('hex');
+  const recentWindowMs = 10 * 60 * 1000;
+
+  // Prune any unused QR pairing token minted from the same IP within the last 10 minutes
+  const sessions = loadAuthSessions().filter((s) => {
+    if (!s.pairedViaQr) return true;
+    const isUnused = s.lastSeen === s.createdAt;
+    const createdMs = Date.parse(s.createdAt || '') || 0;
+    if (isUnused && s.ip === (ip || 'qr-pair') && now - createdMs < recentWindowMs) {
+      return false;
+    }
+    return true;
+  });
+
+  sessions.push({
+    id,
+    tokenHash: crypto.createHash('sha256').update(token).digest('hex'),
+    ip: ip || 'qr-pair',
+    device: 'AWiOS Native',
+    userAgent: 'AWiOS/2.5 (QR-Pairing)',
+    pairedViaQr: true,
+    createdAt: new Date(now).toISOString(),
+    lastSeen: new Date(now).toISOString(),
+    expiresAt: now + SESSION_TTL_MS,
+  });
+  persistAuthSessions(sessions);
+
+  const addrs = getNetworkAddresses(port);
+  const stripSlash = (u = '') => String(u || '').trim().replace(/\/+$/, '');
+  const lanUrl = stripSlash(addrs.lan?.[0]?.url || '');
+  const tailscaleUrl = stripSlash(addrs.tailscale?.[0]?.url || '');
+  const endpoints = [];
+  if (lanUrl) {
+    endpoints.push({ label: '局域网 Wi-Fi', url: lanUrl, kind: 'lan', priority: 1 });
+  }
+  if (tailscaleUrl) {
+    endpoints.push({ label: 'Tailscale', url: tailscaleUrl, kind: 'tailscale', priority: 2 });
+  }
+
+  const hostBase = String(workstationName || os.hostname() || 'Mac')
+    .replace(/\.local$/i, '')
+    .trim() || 'Mac';
+
+  return {
+    schema: 'aw-pair/v1',
+    service: 'codex-lan',
+    name: `${hostBase} · Codex AW`,
+    lanUrl,
+    tailscaleUrl,
+    endpoints,
+    token,
+    issuedAt: new Date(now).toISOString(),
   };
 }

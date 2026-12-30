@@ -47,6 +47,41 @@ function copyAttr(text) {
   return key ? `data-copy-key="${escapeHtml(key)}"` : `data-text="${escapeHtml(String(text || '').slice(0, 2000))}"`;
 }
 
+export function extractTextLines(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) {
+    return val
+      .map((entry) => {
+        if (typeof entry === 'string') return entry;
+        if (entry && typeof entry === 'object') {
+          return String(entry.text ?? entry.summary ?? entry.content ?? '');
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (typeof val === 'object') {
+    return String(val.text ?? val.summary ?? '');
+  }
+  return String(val);
+}
+
+export function resolveCommandOutput(item) {
+  if (!item || typeof item !== 'object') return '';
+  const candidates = [
+    typeof item.commandOutput === 'string' ? item.commandOutput : '',
+    typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : '',
+    typeof item.raw?.aggregatedOutput === 'string' ? item.raw.aggregatedOutput : '',
+  ];
+  let best = '';
+  for (const c of candidates) {
+    if (c.length > best.length) best = c;
+  }
+  return best;
+}
+
 export function truncateTerminalOutput(rawOutput) {
   const full = String(rawOutput ?? '');
   if (!full) {
@@ -257,9 +292,13 @@ export function splitUnifiedDiffByFile(diffText) {
 
 export function normalizeRateLimitWindows(rateLimits) {
   if (!rateLimits || typeof rateLimits !== 'object') return [];
-  const rl = rateLimits.rateLimits || rateLimits;
+  const rl = rateLimits.rateLimits && typeof rateLimits.rateLimits === 'object' ? rateLimits.rateLimits : rateLimits;
+  const byLimitId = rateLimits.rateLimitsByLimitId && typeof rateLimits.rateLimitsByLimitId === 'object'
+    ? rateLimits.rateLimitsByLimitId
+    : null;
   const out = [];
-  const pushWin = (label, win) => {
+  const seenKeys = new Set();
+  const pushWin = (label, win, bucketMeta = {}) => {
     if (!win || typeof win !== 'object') return;
     const used = Number(win.usedPercent ?? win.used_percent ?? win.percentUsed ?? win.utilization ?? NaN);
     const remaining = Number(win.remainingPercent ?? win.remaining_percent ?? NaN);
@@ -273,11 +312,18 @@ export function normalizeRateLimitWindows(rateLimits) {
     if (!niceLabel && durMin > 0) {
       niceLabel = durMin >= 1440 ? `${Math.round(durMin / 1440)} 天窗口` : `${Math.round(durMin / 60)} 小时窗口`;
     }
+    const dedupKey = `${bucketMeta.limitId || 'main'}:${durMin}:${Math.round(pct)}:${resetAt || ''}`;
+    if (seenKeys.has(dedupKey)) return;
+    seenKeys.add(dedupKey);
     out.push({
       label: niceLabel || '额度窗口',
       usedPercent: Math.round(pct),
       remainingPercent: Math.round(100 - pct),
       resetText: formatResetCountdown(resetAt),
+      limitId: bucketMeta.limitId || rl.limitId || '',
+      limitName: bucketMeta.limitName || rl.limitName || '',
+      normalModelSlug: bucketMeta.normalModelSlug || rl.normalModelSlug || '',
+      isSecondaryBucket: Boolean(bucketMeta.isSecondaryBucket),
     });
   };
 
@@ -291,6 +337,36 @@ export function normalizeRateLimitWindows(rateLimits) {
   }
   if (Array.isArray(rl.windows)) {
     rl.windows.forEach((w, idx) => pushWin(w.label || w.name || `窗口 ${idx + 1}`, w));
+  }
+
+  // Append extra metered buckets from rateLimitsByLimitId (e.g. model-specific quota pools)
+  if (byLimitId) {
+    const mainLimitId = String(rl.limitId || '').toLowerCase();
+    for (const [lid, snap] of Object.entries(byLimitId)) {
+      if (!snap || typeof snap !== 'object') continue;
+      if (mainLimitId && lid.toLowerCase() === mainLimitId) continue;
+      const bucketLabel = String(snap.limitName || snap.normalModelSlug || lid || '专项额度').trim();
+      if (snap.primary) {
+        const pDur = Number(snap.primary.windowDurationMins ?? snap.primary.window_duration_mins ?? 0);
+        const suffix = pDur >= 1440 ? '7d' : (pDur > 0 ? `${Math.round(pDur / 60)}h` : '');
+        pushWin(suffix ? `${bucketLabel} (${suffix})` : bucketLabel, snap.primary, {
+          limitId: lid,
+          limitName: bucketLabel,
+          normalModelSlug: snap.normalModelSlug || '',
+          isSecondaryBucket: true,
+        });
+      }
+      if (snap.secondary) {
+        const sDur = Number(snap.secondary.windowDurationMins ?? snap.secondary.window_duration_mins ?? 0);
+        const suffix = sDur >= 1440 ? '7d' : (sDur > 0 ? `${Math.round(sDur / 60)}h` : '次级');
+        pushWin(`${bucketLabel} (${suffix})`, snap.secondary, {
+          limitId: lid,
+          limitName: bucketLabel,
+          normalModelSlug: snap.normalModelSlug || '',
+          isSecondaryBucket: true,
+        });
+      }
+    }
   }
   return out;
 }
@@ -350,7 +426,20 @@ export function renderRateLimitMiniHtml(rateLimits, tokenUsage) {
 export function renderRateLimitPopoverHtml(rateLimits, tokenUsage) {
   const windows = normalizeRateLimitWindows(rateLimits);
   const tok = extractTokenUsageSummary(tokenUsage);
-  const planType = rateLimits?.planType || rateLimits?.rateLimits?.planType || '';
+  const innerRl = rateLimits?.rateLimits && typeof rateLimits.rateLimits === 'object' ? rateLimits.rateLimits : rateLimits;
+  const planType = innerRl?.planType || rateLimits?.planType || '';
+  const ordinaryBlocked = rateLimits?.ordinaryUsageAllowed === false;
+  const spendControlReached = Boolean(innerRl?.spendControlReached);
+  const credits = innerRl?.credits || null;
+
+  const statusAlertHtml = (ordinaryBlocked || spendControlReached)
+    ? `<div class="rate-limit-alert">${ico('alertTriangle', 'ico-xs')}<span>${spendControlReached ? '已触发预算上限控制，部分请求可能受限' : '当前账号常规包含额度已触发限流，请等待重置或使用额外 Credits'}</span></div>`
+    : '';
+
+  const creditsHtml = credits && (credits.unlimited || credits.hasCredits || credits.balance)
+    ? `<div class="rate-limit-credits"><span>额外额度 (Credits)</span><strong>${credits.unlimited ? '无限制' : escapeHtml(String(credits.balance || (credits.hasCredits ? '可用' : '0')))}</strong></div>`
+    : '';
+
   const winHtml = windows.length
     ? windows.map((w) => {
         const cls = w.usedPercent >= 90 ? 'danger' : (w.usedPercent >= 70 ? 'warn' : '');
@@ -358,7 +447,7 @@ export function renderRateLimitPopoverHtml(rateLimits, tokenUsage) {
           <div class="rate-limit-item">
             <div class="rate-limit-top">
               <span>${escapeHtml(w.label)}</span>
-              <span>已用 ${w.usedPercent}% · ${escapeHtml(w.resetText || '实时')}</span>
+              <span>余 ${w.remainingPercent}% · ${escapeHtml(w.resetText || '实时')}</span>
             </div>
             <div class="rate-limit-track"><div class="rate-limit-fill ${cls}" style="width:${w.usedPercent}%"></div></div>
           </div>
@@ -389,7 +478,9 @@ export function renderRateLimitPopoverHtml(rateLimits, tokenUsage) {
       <span class="inspector-section-title">${ico('gauge', 'ico-sm')} 账号限额与用量 ${planType ? `<span class="pill-badge">${escapeHtml(planType)}</span>` : ''}</span>
       <button type="button" class="btn btn-ghost btn-xs" data-action="refresh-rate-limits">${ico('refresh', 'ico-xs')} 刷新</button>
     </div>
+    ${statusAlertHtml}
     ${winHtml}
+    ${creditsHtml}
     ${tokHtml}
   `;
 }
@@ -421,14 +512,16 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
         const qEntry = reqDraft[rawQId];
         const selectedSet = qEntry instanceof Set ? qEntry : (qEntry?.selected instanceof Set ? qEntry.selected : new Set());
         const savedText = typeof qEntry?.text === 'string' ? qEntry.text : '';
+        const isMulti = Boolean(q.isMultiSelect || q.multiSelect || q.is_multi_select);
         const header = q.header ? `<span class="pill-badge">${escapeHtml(q.header)}</span> ` : '';
+        const multiBadge = isMulti ? '<span class="pill-badge">可多选</span> ' : '';
         const optsList = Array.isArray(q.options) ? q.options : [];
         const optHtml = optsList.length
           ? `<div class="question-opts-grid">${optsList.map((opt) => {
               const lbl = typeof opt === 'string' ? opt : (opt.label || opt.value || '');
-              const desc = typeof opt === 'object' && opt.description ? ` — ${opt.description}` : '';
+              const desc = typeof opt === 'object' && opt.description ? opt.description : '';
               const isSel = selectedSet.has(lbl);
-              return `<button type="button" class="question-opt-btn${isSel ? ' selected' : ''}" data-action="select-q-opt" data-req-id="${rid}" data-q-id="${qId}" data-opt-val="${escapeHtml(lbl)}"${disAttr}><span>${escapeHtml(lbl)}</span>${desc ? `<span class="muted">${escapeHtml(desc)}</span>` : ''}</button>`;
+              return `<button type="button" class="question-opt-btn${isSel ? ' selected' : ''}" data-action="select-q-opt" data-req-id="${rid}" data-q-id="${qId}" data-opt-val="${escapeHtml(lbl)}" data-multi="${isMulti ? '1' : '0'}" aria-pressed="${isSel ? 'true' : 'false'}"${disAttr}><span class="question-opt-label">${escapeHtml(lbl)}</span>${desc ? `<span class="muted question-opt-desc">${escapeHtml(desc)}</span>` : ''}</button>`;
             }).join('')}</div>`
           : '';
         const showInput = !optsList.length || q.isOther !== false;
@@ -437,7 +530,7 @@ export function renderApprovalBannerHtml(approvals, currentThreadId, threadTitle
           : '';
         return `
           <div class="question-group" data-q-group="${qId}">
-            <div class="question-prompt">${header}${escapeHtml(q.question || '请确认选项')}</div>
+            <div class="question-prompt">${header}${multiBadge}${escapeHtml(q.question || '请确认选项')}</div>
             ${optHtml}
             ${inputHtml}
           </div>
@@ -726,12 +819,8 @@ export function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo =
 
   // Collapsible Reasoning summary
   if (type === 'reasoning') {
-    const summary = Array.isArray(item.summary)
-      ? item.summary.join('\n')
-      : String(item.reasoningSummary || item.summary || '');
-    const detail = Array.isArray(item.content)
-      ? item.content.join('\n')
-      : String(item.reasoningText || '');
+    const summary = extractTextLines(item.reasoningSummary || item.summary);
+    const detail = extractTextLines(item.reasoningText || item.content);
     const bodyText = (summary || detail || '').trim();
     if (!bodyText && !isRunning) return '';
     const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && isRunning);
@@ -755,7 +844,7 @@ export function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo =
   if (type === 'commandExecution') {
     const cmd = String(item.command || item.raw?.command || '(命令执行)');
     const cwd = String(item.cwd || item.raw?.cwd || '');
-    const output = String(item.aggregatedOutput ?? item.commandOutput ?? item.raw?.aggregatedOutput ?? '');
+    const output = resolveCommandOutput(item);
     const exitCode = item.exitCode ?? item.raw?.exitCode;
     const durMs = item.durationMs ?? item.raw?.durationMs;
     const hasNonZeroExit = exitCode !== undefined && exitCode !== null && Number(exitCode) !== 0;
@@ -789,12 +878,14 @@ export function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo =
   // Live Diff / File Patch card
   if (type === 'fileChange') {
     const changes = Array.isArray(item.changes) ? item.changes : (Array.isArray(item.raw?.changes) ? item.raw.changes : []);
-    const patchText = changes.length
+    const hasInlineChangeDiff = changes.some((c) => c && typeof c === 'object' && Boolean(c.diff));
+    const streamedPatch = String(item.patch || item.fileOutput || '');
+    const patchText = changes.length && (hasInlineChangeDiff || !streamedPatch)
       ? changes.map((c) => {
           const header = `--- a/${c.path || 'file'}\n+++ b/${c.path || 'file'}`;
           return c.diff ? (c.diff.includes('+++') ? c.diff : `${header}\n${c.diff}`) : header;
         }).join('\n')
-      : String(item.patch || item.fileOutput || '');
+      : streamedPatch;
     const stats = parseDiffStats(patchText);
     const titleLabel = changes.length === 1
       ? (changes[0].path || '文件修改')
@@ -873,10 +964,36 @@ export function renderSingleCodexItem(item, collapseAll, expandedMap, timeInfo =
     `;
   }
 
+  // Image Generation card (lightweight; never injects multi-MB raw base64 unless compact)
+  if (type === 'imageGeneration') {
+    const promptText = String(item.revisedPrompt || item.prompt || '').trim();
+    const rawUrl = typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url
+      : (typeof item.savedPath === 'string' && item.savedPath ? `api/workspace/file?raw=1&path=${encodeURIComponent(item.savedPath)}` : '');
+    const isExpanded = expandedMap.has(itemId) ? expandedMap.get(itemId) : (!collapseAll && Boolean(rawUrl));
+    const sizeHint = item._omittedLargeBase64 && item._originalBytes
+      ? `已省略约 ${(item._originalBytes / 1048576).toFixed(1)} MB 内联图像数据以保障移动端流畅`
+      : '';
+    return `
+      <div class="codex-card codex-tool-card${isExpanded ? '' : ' is-collapsed'}" data-item-id="${escapeHtml(itemId)}">
+        <button type="button" class="codex-card-head" data-action="toggle-codex-card" data-card-id="${escapeHtml(itemId)}">
+          <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
+          ${ico('image', 'ico-sm')}
+          <span class="codex-card-title">图像生成${promptText ? `: ${escapeHtml(promptText.slice(0, 64))}` : ''}</span>
+          <span class="pill-badge">${isRunning ? '生成中' : escapeHtml(String(item.status || '完成'))}</span>
+        </button>
+        <div class="codex-card-body">
+          ${rawUrl ? `<img class="msg-img-thumb" src="${escapeHtml(rawUrl)}" alt="生成图像" loading="lazy" data-action="lightbox" data-src="${escapeHtml(rawUrl)}" />` : ''}
+          ${promptText ? `<div style="font-size:12.5px;color:var(--text-muted);line-height:1.5;margin-top:6px;">${escapeHtml(promptText)}</div>` : ''}
+          ${sizeHint ? `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">${escapeHtml(sizeHint)}</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
   return '';
 }
 
-function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
+function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap, renderEntryHtml) {
   if (!groupItems.length) return '';
   let cmdCount = 0;
   let diffCount = 0;
@@ -890,7 +1007,7 @@ function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
     if (it.type === 'commandExecution') cmdCount += 1;
     else if (it.type === 'fileChange') diffCount += 1;
     else if (it.type === 'reasoning') reasonCount += 1;
-    else if (it.type === 'mcpToolCall' || it.type === 'webSearch') toolCount += 1;
+    else if (it.type === 'mcpToolCall' || it.type === 'webSearch' || it.type === 'imageGeneration') toolCount += 1;
     if (isProcessItemRunning(it)) runningCount += 1;
     if (isProcessItemErrored(it)) errorCount += 1;
   }
@@ -913,6 +1030,16 @@ function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
     ? expandedMap.get(groupId)
     : (!collapseAll && shouldAutoExpand);
 
+  // Defer rendering collapsed mega-groups (>20 steps) until clicked so mobile Safari never OOMs on huge threads
+  const lazyDefer = !isExpanded && groupItems.length > 20;
+  const bodyHtml = lazyDefer
+    ? ''
+    : groupItems
+        .map((entry) => (typeof entry.html === 'string' ? entry.html : (renderEntryHtml ? renderEntryHtml(entry) : '')))
+        .filter(Boolean)
+        .join('');
+  if (!lazyDefer && !bodyHtml) return '';
+
   const badgeHtml = runningCount > 0
     ? '<span class="codex-exit-pill running">运行中</span>'
     : (errorCount > 0
@@ -924,7 +1051,7 @@ function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
     : (errorCount > 0 ? ico('alertTriangle', 'ico-sm') : ico('layers', 'ico-sm'));
 
   return `
-    <div class="codex-step-group${isExpanded ? '' : ' is-collapsed'}${runningCount > 0 ? ' is-running' : ''}${errorCount > 0 ? ' has-error' : ''}" data-group-id="${escapeHtml(groupId)}">
+    <div class="codex-step-group${isExpanded ? '' : ' is-collapsed'}${runningCount > 0 ? ' is-running' : ''}${errorCount > 0 ? ' has-error' : ''}" data-group-id="${escapeHtml(groupId)}"${lazyDefer ? ' data-lazy-steps="1"' : ''}>
       <button type="button" class="codex-step-group-head" data-action="toggle-step-group" data-group-id="${escapeHtml(groupId)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
         <span class="codex-card-chevron">${ico('chevronRight', 'ico-xs')}</span>
         ${leadIcon}
@@ -932,7 +1059,7 @@ function renderProcessStepGroup(groupItems, groupId, collapseAll, expandedMap) {
         ${badgeHtml}
       </button>
       <div class="codex-step-group-body">
-        ${groupItems.map((entry) => entry.html).join('')}
+        ${bodyHtml}
       </div>
     </div>
   `;
@@ -1001,6 +1128,8 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
     visibleTurnLimit = 24,
     activeTurnId = '',
     optimisticUserTurn = null,
+    pagination = null,
+    loadingEarlierTurns = false,
   } = opts;
   const turns = Array.isArray(threadDetail?.turns) ? threadDetail.turns : [];
   const renderedIds = new Set();
@@ -1021,6 +1150,14 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
         </button>
       </div>
     `);
+  } else if (pagination?.hasMore) {
+    blocks.push(`
+      <div class="chat-load-earlier-wrap">
+        <button type="button" class="btn btn-ghost btn-sm chat-load-earlier-btn" data-action="load-earlier-turns"${loadingEarlierTurns ? ' disabled aria-busy="true"' : ''}>
+          ${ico('history', 'ico-xs')}<span>${loadingEarlierTurns ? '正在加载更早轮次...' : '加载更早轮次'}</span>
+        </button>
+      </div>
+    `);
   }
 
   const buildGroupedTurnParts = (rawList, turnObj, turnKey) => {
@@ -1028,10 +1165,16 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
     let pendingGroup = [];
     let groupIdx = 0;
 
+    const renderProcessEntry = (entry) => renderSingleCodexItem(entry.item, collapseAll, expandedMap, null, {
+      fallbackId: `${turnKey}_${entry.type}_${entry.itemIdx}`,
+      expandedDiffs,
+    });
+
     const flushGroup = () => {
       if (!pendingGroup.length) return;
       const gid = `grp_${turnKey}_${groupIdx++}`;
-      out.push(renderProcessStepGroup(pendingGroup, gid, collapseAll, expandedMap));
+      const grpHtml = renderProcessStepGroup(pendingGroup, gid, collapseAll, expandedMap, renderProcessEntry);
+      if (grpHtml) out.push(grpHtml);
       pendingGroup = [];
     };
 
@@ -1039,15 +1182,14 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
       const item = rawList[itemIdx];
       const type = item?.type || 'unknown';
       const isMsg = !isProcessItemType(type);
-      const rawTs = isMsg ? resolveItemTimestamp(item, turnObj) : null;
-      const tInfo = rawTs ? formatMsgTime(rawTs) : null;
-      const html = renderSingleCodexItem(item, collapseAll, expandedMap, tInfo, {
-        fallbackId: `${turnKey}_${type}_${itemIdx}`,
-        expandedDiffs,
-      });
-      if (!html) continue;
-
       if (isMsg) {
+        const rawTs = resolveItemTimestamp(item, turnObj);
+        const tInfo = rawTs ? formatMsgTime(rawTs) : null;
+        const html = renderSingleCodexItem(item, collapseAll, expandedMap, tInfo, {
+          fallbackId: `${turnKey}_${type}_${itemIdx}`,
+          expandedDiffs,
+        });
+        if (!html) continue;
         flushGroup();
         if (tInfo && tInfo.dayKey !== lastDayKey) {
           lastDayKey = tInfo.dayKey;
@@ -1055,7 +1197,14 @@ export function renderThreadTimelineHtml(threadDetail, streamingItemsMap, opts =
         }
         out.push(html);
       } else {
-        pendingGroup.push({ item, html });
+        // Keep only renderable process types in pendingGroup
+        if (
+          type === 'reasoning' || type === 'commandExecution' || type === 'fileChange' || type === 'plan'
+          || type === 'mcpToolCall' || type === 'webSearch' || type === 'contextCompaction'
+          || type === 'enteredReviewMode' || type === 'exitedReviewMode' || type === 'imageGeneration'
+        ) {
+          pendingGroup.push({ item, type, itemIdx });
+        }
       }
     }
     flushGroup();
@@ -1248,11 +1397,28 @@ export function renderGitChangesSectionHtml({ gitStatus, gitLoading = false, git
 // --- Right Drawer: Inspector Tab (Git Changes + Connection + Rate Limits + Token Usage + Diff + Plan) ---
 export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, liveDiff, livePlan, liveTokenUsage, gitState, expandedMap = new Map(), expandedDiffs = new Set() }) {
   const gitHtml = renderGitChangesSectionHtml({ ...(gitState || {}), expandedDiffs });
-  const mode = codexStatus?.mode;
+  const mode = codexStatus?.mode || codexStatus?.connectionMode;
   const state = codexStatus?.state || 'disconnected';
   const modeTitle = state === 'connected'
-    ? (mode === 'daemon' ? 'Daemon 共享实时' : '独立托管 App Server')
+    ? (mode === 'daemon' ? '共享 Daemon 实时' : '独立托管 App Server')
     : (state === 'reconnecting' ? '正在重连中...' : '未连接');
+  const rssText = Number.isFinite(Number(codexStatus?.childRssMb)) && Number(codexStatus.childRssMb) > 0
+    ? ` · 内存 ${Number(codexStatus.childRssMb)} MB`
+    : '';
+  const cliVerText = codexStatus?.connectedCliVersion
+    ? ` · CLI v${String(codexStatus.connectedCliVersion).replace(/^v/i, '')}`
+    : '';
+  const mismatchHtml = codexStatus?.cliVersionMismatch
+    ? `
+      <div class="conn-upgrade-hint-card">
+        <div class="conn-upgrade-hint-copy">
+          ${ico('sparkles', 'ico-xs')}
+          <span>本机 Codex CLI 已更新至 v${escapeHtml(String(codexStatus.localCliVersion || '').replace(/^v/i, ''))}（当前连接 v${escapeHtml(String(codexStatus.connectedCliVersion || '').replace(/^v/i, ''))}）</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-xs" data-action="smooth-upgrade-reconnect">${ico('refresh', 'ico-xs')} 空闲平滑重连升级</button>
+      </div>
+    `
+    : '';
 
   const connHtml = `
     <div class="inspector-section">
@@ -1263,10 +1429,12 @@ export function renderInspectorTabHtml({ codexStatus, rateLimits, threadDetail, 
       <div class="tool-row-card">
         <div class="tool-row-main">
           <div class="tool-row-name">${escapeHtml(modeTitle)}</div>
-          <div class="tool-row-desc">${codexStatus?.pid ? `PID ${codexStatus.pid}` : '未启动子进程'}${codexStatus?.daemonSocketExists ? ' · 已发现共享 Socket' : ''}${codexStatus?.lastError ? ` · ${escapeHtml(codexStatus.lastError)}` : ''}</div>
+          <div class="tool-row-desc">${codexStatus?.pid ? `PID ${codexStatus.pid}` : '未启动子进程'}${rssText}${cliVerText}${codexStatus?.daemonSocketExists ? ' · 已发现共享 Socket' : ''}${codexStatus?.lastError ? ` · ${escapeHtml(codexStatus.lastError)}` : ''}</div>
+          ${codexStatus?.lastDaemonFailure && mode !== 'daemon' ? `<div class="tool-row-desc" style="margin-top:3px;">共享 Daemon 回退说明：${escapeHtml(codexStatus.lastDaemonFailure)}</div>` : ''}
         </div>
         <span class="pill-badge">${escapeHtml(state)}</span>
       </div>
+      ${mismatchHtml}
     </div>
   `;
 
