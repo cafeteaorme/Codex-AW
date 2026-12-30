@@ -100,6 +100,7 @@ if (typeof workbenchBridge.readSharedSyncFields === 'function') {
 }
 const PORT = Number(process.env.CODEX_LAN_PORT || cfgInit.port || 8788);
 const HOST = process.env.CODEX_LAN_HOST || cfgInit.host || '0.0.0.0';
+let rateLimitsCache = { ts: 0, promise: null, data: null };
 
 const PKG_JSON = (() => {
   try {
@@ -308,11 +309,14 @@ function normalizeThreadSummary(rawThread, annMap = null, sqliteMetaMap = null, 
   const childThreads = rawChildThreads.slice(0, 12);
   const childThreadCount = spawnSummary?.byParentCount?.get(id) || rawChildThreads.length || 0;
 
+  const rawPreview = String(rawThread?.preview || '').trim();
+  const preview = rawPreview.length > 240 ? `${rawPreview.slice(0, 240)}…` : rawPreview;
+
   return {
     id,
     title,
     name: rawThread?.name || sq?.title || '',
-    preview: String(rawThread?.preview || ''),
+    preview,
     cwd,
     projectName: projectNameFromCwd(cwd),
     model: ann.model || rawThread?.model || sq?.model || '',
@@ -3383,21 +3387,37 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (p === '/api/codex/rate-limits' && method === 'GET') {
-    const [rlRes, usageRes] = await Promise.all([
-      codexBridge.readRateLimits().catch(() => null),
-      codexBridge.readUsage().catch(() => null),
-    ]);
-    const snap = codexBridge.getLatestRateLimitsSnapshot();
-    return sendJson(res, 200, {
-      ok: true,
-      rateLimits: rlRes?.rateLimits || snap?.rateLimits || rlRes || codexBridge.getLatestRateLimits(),
-      rateLimitsByLimitId: rlRes?.rateLimitsByLimitId || snap?.rateLimitsByLimitId || null,
-      ordinaryUsageAllowed: rlRes?.ordinaryUsageAllowed ?? snap?.ordinaryUsageAllowed ?? null,
-      accountId: rlRes?.accountId ?? snap?.accountId ?? null,
-      rateLimitResetCredits: rlRes?.rateLimitResetCredits || snap?.rateLimitResetCredits || null,
-      updatedAt: snap?.updatedAt || new Date().toISOString(),
-      usage: usageRes || null,
+    const force = urlObj.searchParams.get('force') === '1' || urlObj.searchParams.get('fresh') === '1';
+    const now = Date.now();
+    if (!force && rateLimitsCache.data && now - rateLimitsCache.ts < 30_000) {
+      return sendJson(res, 200, rateLimitsCache.data);
+    }
+    if (!force && rateLimitsCache.promise) {
+      return sendJson(res, 200, await rateLimitsCache.promise);
+    }
+    const fetchPromise = (async () => {
+      const [rlRes, usageRes] = await Promise.all([
+        codexBridge.readRateLimits().catch(() => null),
+        codexBridge.readUsage().catch(() => null),
+      ]);
+      const snap = codexBridge.getLatestRateLimitsSnapshot();
+      const payload = {
+        ok: true,
+        rateLimits: rlRes?.rateLimits || snap?.rateLimits || rlRes || codexBridge.getLatestRateLimits(),
+        rateLimitsByLimitId: rlRes?.rateLimitsByLimitId || snap?.rateLimitsByLimitId || null,
+        ordinaryUsageAllowed: rlRes?.ordinaryUsageAllowed ?? snap?.ordinaryUsageAllowed ?? null,
+        accountId: rlRes?.accountId ?? snap?.accountId ?? null,
+        rateLimitResetCredits: rlRes?.rateLimitResetCredits || snap?.rateLimitResetCredits || null,
+        updatedAt: snap?.updatedAt || new Date().toISOString(),
+        usage: usageRes || null,
+      };
+      rateLimitsCache = { ts: Date.now(), promise: null, data: payload };
+      return payload;
+    })().finally(() => {
+      if (rateLimitsCache.promise === fetchPromise) rateLimitsCache.promise = null;
     });
+    rateLimitsCache.promise = fetchPromise;
+    return sendJson(res, 200, await fetchPromise);
   }
 
   // --- Threads CRUD & Actions ---
@@ -3454,7 +3474,20 @@ async function handleApi(req, res, urlObj) {
       return (b.lastActivityMs || 0) - (a.lastActivityMs || 0);
     });
 
-    const groups = groupThreadsByCwd(threads);
+    const includeGroupThreads = urlObj.searchParams.get('includeGroupThreads') === '1';
+    const rawGroups = groupThreadsByCwd(threads);
+    const groups = includeGroupThreads
+      ? rawGroups
+      : rawGroups.map((g) => ({
+          cwd: g.cwd,
+          projectName: g.projectName,
+          latestActivityMs: g.latestActivityMs,
+          lastActivityAt: g.lastActivityAt,
+          hasPinned: g.hasPinned,
+          hasRunning: g.hasRunning,
+          count: g.threads.length,
+          threadIds: g.threads.map((t) => t.id),
+        }));
     const pendingApprovals = codexBridge
       .listPendingApprovals()
       .filter((a) => !a.threadId || (!btwIds.has(a.threadId) && !codexBridge.isHiddenThread(a.threadId)));

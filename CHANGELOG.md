@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.1] - 2026-12-31
+
+### Fixed & Perf（限额缓存 · 线程列表瘦身 · 侧栏规则对齐 Antigravity · 策略弹窗修复）
+- `GET /api/codex/rate-limits` 新增 30 秒 TTL 与单飞并发缓存（支持 `?force=1`），消除重复 RPC 阻塞。
+- `GET /api/threads` 对 `preview` 做 240 字截断并将 `groups` 瘦身为轻量摘要，大幅压缩传输体积。
+- 侧栏筛选顺序对齐 `全部 / 进行中 / 星标 / 待审批 / 已归档`，补齐折叠项目组活跃圆点与「草稿」标签；统一沙盒+审批弹窗点击后保持展开实时更新。
+
 ## [1.7.0] - 2026-12-31
 
 ### Unified（AW Unified Shell v1 · 对齐 Antigravity 基准统一壳层）

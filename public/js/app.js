@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Codex AW v1.7.0 — Main Frontend Controller
+   Codex AW v1.7.1 — Main Frontend Controller
    Zero external dependencies · 100% Emoji-free · Modern responsive UI compliant
    ========================================================================== */
 
@@ -39,7 +39,7 @@ import {
   truncateTerminalOutput,
 } from './codex-render.js';
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const DEFAULT_TURN_PAGE_LIMIT = 30;
 const LOAD_THREADS_COOLDOWN_MS = 1200;
 
@@ -902,7 +902,7 @@ function closeLightbox(fromStack = false) {
 }
 
 // --- Popovers ---
-const POPOVER_IDS = ['slashPopover', 'atSkillPopover', 'skillPopover', 'tplPopover', 'modelPopover', 'sandboxPopover', 'approvalPopover', 'sessionMoreMenu', 'sidebarSortMenu', 'rateLimitPopover'];
+const POPOVER_IDS = ['slashPopover', 'atSkillPopover', 'skillPopover', 'tplPopover', 'modelPopover', 'sandboxPopover', 'sessionMoreMenu', 'sidebarSortMenu', 'rateLimitPopover'];
 
 function closeAllPopovers(exceptId = null) {
   for (const id of POPOVER_IDS) {
@@ -912,7 +912,6 @@ function closeAllPopovers(exceptId = null) {
   }
   if (exceptId !== 'modelPopover') $('modelTierBtn')?.setAttribute('aria-expanded', 'false');
   if (exceptId !== 'sandboxPopover') $('sandboxBtn')?.setAttribute('aria-expanded', 'false');
-  if (exceptId !== 'approvalPopover') $('approvalPolicyBtn')?.setAttribute('aria-expanded', 'false');
   if (exceptId !== 'sessionMoreMenu') $('sessionMoreBtn')?.setAttribute('aria-expanded', 'false');
   if (exceptId !== 'sidebarSortMenu') $('sidebarSortBtn')?.setAttribute('aria-expanded', 'false');
   if (exceptId !== 'rateLimitPopover') $('rateLimitMini')?.setAttribute('aria-expanded', 'false');
@@ -1875,6 +1874,8 @@ function renderSidebar() {
       : '';
     const queueBadge = t.queuedCount > 0 ? `<span class="session-state-tag awaiting_confirm">队列 ${t.queuedCount}</span>` : '';
     const currentTag = active ? '<span class="session-current-tag">当前</span>' : '';
+    const hasDraft = Boolean(t.id && localStorage.getItem(getDraftStorageKey(t.id)));
+    const draftTag = hasDraft ? '<span class="session-draft-tag">草稿</span>' : '';
     const pinIcon = t.pinned ? `<span class="session-flag">${ico('pin', 'ico-xs')}</span>` : '';
     const starIcon = t.starred ? `<span class="session-flag star-active" style="display:inline-flex;">${ico('starFilled', 'ico-xs')}</span>` : '';
     const snippetText = q ? (state.sidebarSearchHits.get(t.id)?.snippet || t.matchSnippet || '') : '';
@@ -1938,6 +1939,7 @@ function renderSidebar() {
             ${pinIcon}${starIcon}
             <span class="session-item-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
             ${currentTag}
+            ${draftTag}
           </div>
           ${snippetHtml}
           <div class="session-item-meta">
@@ -2041,6 +2043,8 @@ function renderSidebar() {
         latestMs: 0,
         hasActiveState: false,
         minPriority: 99,
+        bestTier: 'idle',
+        activeCount: 0,
       });
     }
     const g = groups.get(key);
@@ -2049,8 +2053,14 @@ function renderSidebar() {
     if (ms > g.latestMs) g.latestMs = ms;
     const tier = getThreadVisualTier(t, now);
     const prio = ATTENTION_META[tier].priority;
-    if (prio < g.minPriority) g.minPriority = prio;
-    if (tier !== 'idle') g.hasActiveState = true;
+    if (prio < g.minPriority) {
+      g.minPriority = prio;
+      g.bestTier = tier;
+    }
+    if (tier !== 'idle') {
+      g.hasActiveState = true;
+      g.activeCount += 1;
+    }
   }
 
   const projGroups = Array.from(groups.values());
@@ -2084,6 +2094,9 @@ function renderSidebar() {
     const addBtn = g.cwd
       ? `<button type="button" class="proj-group-add" data-action="quick-draft-cwd" data-cwd="${escapeHtml(g.cwd)}" title="在 ${escapeHtml(g.label)} 新建草稿" aria-label="在 ${escapeHtml(g.label)} 新建">${ico('plus', 'ico-xs')}</button>`
       : '';
+    const collapsedStatusDot = !isOpen && g.hasActiveState
+      ? `<span class="dot ${ATTENTION_META[g.bestTier]?.dotCls || 'running'}" title="${escapeHtml(ATTENTION_META[g.bestTier]?.label || '进行中')} (${g.activeCount})"></span>`
+      : (hasCurrentThread && !isOpen ? '<span class="proj-active-dot" title="包含当前线程"></span>' : '');
     html.push(`
       <div class="proj-group${isOpen ? ' open' : ''}${hasCurrentThread ? ' has-active' : ''}">
         <div class="proj-group-head">
@@ -2091,7 +2104,7 @@ function renderSidebar() {
             ${ico('chevronRight', 'ico-xs proj-group-chevron')}
             ${ico('folder', 'ico-xs')}
             <span class="proj-group-name" title="${escapeHtml(g.cwd || g.label)}">${escapeHtml(g.label)}</span>
-            ${hasCurrentThread && !isOpen ? '<span class="proj-active-dot" title="包含当前线程"></span>' : ''}
+            ${collapsedStatusDot}
             <span class="proj-group-count">${g.threads.length}</span>
           </button>
           ${addBtn}
@@ -2107,34 +2120,12 @@ function renderSidebar() {
 }
 
 // --- Render Topbar & Session More Menu ---
-function renderTopbarGitButton() {
-  const btn = $('gitChangesTopBtn');
-  if (!btn) return;
-  const gs = state.gitStatus;
-  if (!gs || !gs.isGitRepo) {
-    btn.classList.add('hidden');
-    return;
-  }
-  const count = Array.isArray(gs.files) ? gs.files.length : 0;
-  btn.classList.remove('hidden', 'confirm', 'live');
-  if (count > 0) {
-    btn.classList.add('confirm');
-    btn.innerHTML = `${ico('gitBranch', 'ico-xs')}<span class="topbar-git-text">Git ${count}</span>`;
-    btn.title = `分支 ${gs.branch || 'HEAD'} · ${count} 个未提交变更 (+${gs.totalAdded || 0} / -${gs.totalRemoved || 0})`;
-  } else {
-    btn.innerHTML = `${ico('gitBranch', 'ico-xs')}<span class="topbar-git-text">${escapeHtml(gs.branch || 'Git')}</span>`;
-    btn.title = `分支 ${gs.branch || 'HEAD'} · 工作区干净`;
-  }
-}
-
 function renderTopbar() {
   const t = state.currentThread || getThreadById(state.currentThreadId);
   const titleEl = $('stageTitle');
   const subEl = $('stageSub');
   const moreWrap = $('sessionMoreWrap');
   const backBtn = $('backParentBtn');
-
-  renderTopbarGitButton();
 
   if (!t) {
     backBtn?.classList.add('hidden');
@@ -2587,11 +2578,10 @@ function syncTurnElapsedTimer() {
   }
 }
 
-// --- Composer Controls (Model/Effort, Sandbox, Approval Policy, Dual Stop+Send) ---
+// --- Composer Controls (Model/Effort, Unified Sandbox+Approval Policy, Dual Stop+Send) ---
 function renderComposerControls() {
   const modelBtn = $('modelTierBtn');
   const sbBtn = $('sandboxBtn');
-  const apBtn = $('approvalPolicyBtn');
   const ctxBadge = $('ctxUsageBadge');
   const stopBtn = $('stopBtn');
   const sendBtn = $('sendBtn');
@@ -2617,10 +2607,6 @@ function renderComposerControls() {
     sbBtn.className = `composer-policy-trigger ${sb.cls || ''}${highRisk ? ' is-danger' : ''}`;
     sbBtn.title = `沙盒：${sb.title} · 审批：${ap.title}（点击统一切换）`;
     sbBtn.innerHTML = `${ico(highRisk ? 'shieldAlert' : 'shieldCheck', 'ico-xs')}<span>${escapeHtml(sb.short)} · ${escapeHtml(ap.short)}</span>`;
-  }
-  if (apBtn) {
-    apBtn.className = `composer-policy-trigger ${ap.cls || ''}`;
-    apBtn.innerHTML = `${ico('shieldCheck', 'ico-xs')}<span>${escapeHtml(ap.short)}</span>`;
   }
 
   // Red top border when full-access + never approval (unattended high-risk mode)
@@ -2651,22 +2637,6 @@ function renderComposerControls() {
       ctxBadge.textContent = '';
       ctxBadge.classList.remove('is-warn', 'is-danger');
       ctxBadge.classList.add('hidden');
-    }
-  }
-  const ctxBar = $('ctxProgressBar');
-  const ctxFill = $('ctxProgressFill');
-  if (ctxBar && ctxFill) {
-    if (tok && tok.ctxWindow > 0 && tok.ctxPct !== null) {
-      const pct = Math.max(0, Math.min(100, tok.ctxPct));
-      ctxBar.classList.remove('hidden');
-      ctxBar.setAttribute('aria-valuenow', String(pct));
-      ctxFill.style.width = `${pct}%`;
-      ctxFill.classList.toggle('is-warn', pct > 75 && pct <= 85);
-      ctxFill.classList.toggle('is-danger', pct > 85);
-    } else {
-      ctxBar.classList.add('hidden');
-      ctxFill.style.width = '0%';
-      ctxFill.classList.remove('is-warn', 'is-danger');
     }
   }
 
@@ -2907,12 +2877,12 @@ function openModelPopover(forceOpen = false) {
   if (!forceOpen) sfx.tap();
 }
 
-function openSandboxPopover() {
+function openSandboxPopover(forceOpen = false) {
   const pop = $('sandboxPopover');
   if (!pop) return;
-  const open = pop.classList.contains('hidden');
-  closeAllPopovers(open ? 'sandboxPopover' : null);
-  if (!open) return;
+  const shouldOpen = forceOpen ? true : pop.classList.contains('hidden');
+  closeAllPopovers(shouldOpen ? 'sandboxPopover' : null);
+  if (!shouldOpen) return;
 
   pop.innerHTML = `
     <div class="aw-policy-group-label">沙盒隔离权限 (Sandbox)</div>
@@ -2949,34 +2919,7 @@ function openSandboxPopover() {
   `;
   pop.classList.remove('hidden');
   $('sandboxBtn')?.setAttribute('aria-expanded', 'true');
-  sfx.tap();
-}
-
-function openApprovalPopover() {
-  const pop = $('approvalPopover');
-  if (!pop) return;
-  const open = pop.classList.contains('hidden');
-  closeAllPopovers(open ? 'approvalPopover' : null);
-  if (!open) return;
-
-  pop.innerHTML = `
-    <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px;">审批策略 (Approval Policy)</div>
-    ${APPROVAL_OPTIONS.map((opt) => {
-      const active = opt.id === state.selectedApproval;
-      return `
-        <button type="button" class="policy-opt-card${active ? ' active' : ''}" data-action="pick-approval" data-approval-id="${opt.id}">
-          <div class="policy-opt-body">
-            <div class="policy-opt-title"><span>${escapeHtml(opt.title)}</span></div>
-            <div class="policy-opt-desc">${escapeHtml(opt.desc)}</div>
-          </div>
-          ${active ? ico('check', 'ico-sm') : ''}
-        </button>
-      `;
-    }).join('')}
-  `;
-  pop.classList.remove('hidden');
-  $('approvalPolicyBtn')?.setAttribute('aria-expanded', 'true');
-  sfx.tap();
+  if (!forceOpen) sfx.tap();
 }
 
 function openSlashPopover(filter = '') {
@@ -3325,7 +3268,6 @@ async function loadGitStatus({ force = false } = {}) {
   if (!cwd) {
     state.gitStatus = null;
     state.gitLoadedCwd = '';
-    renderTopbarGitButton();
     return;
   }
   if (!force && state.gitLoading && state.gitLoadedCwd === cwd) return;
@@ -3345,7 +3287,6 @@ async function loadGitStatus({ force = false } = {}) {
     state.gitError = err.message || '读取 Git 状态失败';
   } finally {
     state.gitLoading = false;
-    renderTopbarGitButton();
     if (state.rightOpen && (state.rightTab === 'inspector' || state.rightTab === 'files')) {
       renderRightPane();
     }
@@ -7066,11 +7007,6 @@ function bindEvents() {
     const pid = $('backParentBtn')?.dataset.parentThreadId;
     if (pid) openThread(pid);
   });
-  $('gitChangesTopBtn')?.addEventListener('click', () => {
-    setRightPaneOpen(true, 'inspector');
-    loadGitStatus({ force: true });
-    sfx.tap();
-  });
   $('openSidebarBtn')?.addEventListener('click', () => { openMobileSidebar(); sfx.tap(); });
   $('closeSidebarBtn')?.addEventListener('click', () => closeMobileSidebar());
   $('mobileBackdrop')?.addEventListener('click', () => {
@@ -7281,7 +7217,6 @@ function bindEvents() {
   $('tplBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openTplPopover(); });
   $('modelTierBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openModelPopover(); });
   $('sandboxBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openSandboxPopover(); });
-  $('approvalPolicyBtn')?.addEventListener('click', (e) => { e.stopPropagation(); openApprovalPopover(); });
   $('btwOpenBtn')?.addEventListener('click', () => {
     setRightPaneOpen(true, 'btw');
     setTimeout(() => $('btwPanelInput')?.focus(), 60);
@@ -7897,7 +7832,7 @@ function bindEvents() {
       state.selectedSandbox = actEl.dataset.sandboxId;
       renderComposerControls();
       renderTopbar();
-      closeAllPopovers();
+      openSandboxPopover(true);
       persistThreadSetting({ sandbox: state.selectedSandbox }, prevSnap);
       if (state.selectedSandbox === 'danger-full-access') {
         showToast('已切换为完全访问模式 (danger-full-access)，请留意命令与文件写入风险');
@@ -7910,7 +7845,7 @@ function bindEvents() {
       state.selectedApproval = actEl.dataset.approvalId;
       renderComposerControls();
       renderTopbar();
-      closeAllPopovers();
+      openSandboxPopover(true);
       persistThreadSetting({ approvalPolicy: state.selectedApproval }, prevSnap);
       sfx.tap();
       return;

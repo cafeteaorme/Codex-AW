@@ -5515,6 +5515,18 @@ mark.chat-search-hit.is-current {
   flex-shrink: 0;
   line-height: 1.25;
 }
+.session-draft-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--warn-soft);
+  color: var(--warn);
+  flex-shrink: 0;
+  line-height: 1.25;
+}
 
 .proj-group.has-active .proj-group-head {
   color: var(--accent-text);
