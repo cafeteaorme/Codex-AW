@@ -99,6 +99,42 @@ function normalizeOptionalHttpUrl(raw) {
   }
 }
 
+export function normalizePeerWorkbenches(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32);
+    if (!id || seen.has(id)) continue;
+    const name = String(item.name || id).trim().slice(0, 48) || id;
+    const url = normalizeOptionalHttpUrl(item.url);
+    let parsedPort = 0;
+    if (url && url !== 'disabled') {
+      try {
+        const u = new URL(url);
+        if (u.port) parsedPort = Number(u.port) || 0;
+      } catch {}
+    }
+    let peerPath = String(item.path || '').trim();
+    if (peerPath) {
+      if (!peerPath.startsWith('/')) peerPath = `/${peerPath}`;
+      if (!peerPath.endsWith('/')) peerPath = `${peerPath}/`;
+      peerPath = peerPath.replace(/\/{2,}/g, '/').slice(0, 120);
+    } else {
+      peerPath = `/${id}/`;
+    }
+    const rawPort = Number(item.localPort);
+    const localPort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+      ? rawPort
+      : parsedPort;
+    seen.add(id);
+    out.push({ id, name, url, path: peerPath, localPort });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export function syncConfigFromShared() {
   if (!sharedSyncAdapter || typeof sharedSyncAdapter.read !== 'function') return null;
   try {
@@ -281,6 +317,7 @@ export function initConfig(initialPin = null) {
       useSharedDaemon: true,
       autoStartDaemon: false,
       peerWorkbenchUrl: '',
+      peerWorkbenches: [],
       publicBaseUrl: '',
       quickPhrases: ['继续', '总结当前进度', '运行测试验证', '解释刚才的改动'],
       pinnedWorkspaces: [
@@ -352,6 +389,8 @@ export function saveConfig(patch) {
         next.uiPrefs = { ...(cfg.uiPrefs || {}), ...val };
       } else if (key === 'peerWorkbenchUrl' && typeof val === 'string') {
         next.peerWorkbenchUrl = normalizeOptionalHttpUrl(val);
+      } else if (key === 'peerWorkbenches') {
+        next.peerWorkbenches = normalizePeerWorkbenches(val);
       } else if (key === 'publicBaseUrl' && typeof val === 'string') {
         const norm = normalizeOptionalHttpUrl(val);
         next.publicBaseUrl = norm === 'disabled' ? '' : norm;
@@ -402,6 +441,7 @@ export function getPublicConfig() {
     useSharedDaemon: cfg.useSharedDaemon !== false,
     autoStartDaemon: Boolean(cfg.autoStartDaemon),
     peerWorkbenchUrl: cfg.peerWorkbenchUrl || '',
+    peerWorkbenches: normalizePeerWorkbenches(cfg.peerWorkbenches),
     publicBaseUrl: cfg.publicBaseUrl || '',
     pinnedWorkspaces: Array.isArray(cfg.pinnedWorkspaces) ? cfg.pinnedWorkspaces : [],
     recentWorkspaces: Array.isArray(cfg.recentWorkspaces) ? cfg.recentWorkspaces : [],

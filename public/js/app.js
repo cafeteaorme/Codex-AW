@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Codex AW v1.6.0 — Main Frontend Controller
+   Codex AW v1.6.1 — Main Frontend Controller
    Zero external dependencies · 100% Emoji-free · Modern responsive UI compliant
    ========================================================================== */
 
@@ -39,7 +39,7 @@ import {
   truncateTerminalOutput,
 } from './codex-render.js';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.1';
 const DEFAULT_TURN_PAGE_LIMIT = 30;
 const LOAD_THREADS_COOLDOWN_MS = 1200;
 
@@ -397,6 +397,9 @@ const state = {
   clientErrors: [],
   openThreadSeq: 0,
   openThreadAbort: null,
+  openThreadInFlightId: null,
+  openThreadPendingSilentReload: false,
+  currentThreadLoadError: null,
   modalRenderToken: 0,
   sendingPrompt: false,
   btwSending: false,
@@ -422,6 +425,7 @@ const state = {
   toolsLoaded: false,
   pendingUpdate: null,
   peerStatus: null,
+  peersStatus: null,
   peerPollTimer: 0,
   draftCwd: '',
   draftTitle: '',
@@ -2351,6 +2355,16 @@ function renderChatCanvas(forceScrollBottom = false, opts = {}) {
 
   if (!state.currentThreadId || !state.currentThread) {
     if (state.currentThreadId && !state.currentThread) {
+      if (state.currentThreadLoadError && state.currentThreadLoadError.threadId === state.currentThreadId) {
+        inner.innerHTML = `
+          <div class="empty-state" style="padding:48px 16px;">
+            <h3>加载线程记录失败</h3>
+            <p style="color:var(--text-muted);margin:6px 0 16px;">${escapeHtml(state.currentThreadLoadError.message || '网络异常或响应超时，请稍后重试')}</p>
+            <button type="button" class="btn btn-primary" data-action="retry-open-thread">${ico('refresh', 'ico-xs')} 重新加载</button>
+          </div>
+        `;
+        return;
+      }
       inner.innerHTML = '<div class="empty-state" style="padding:48px 16px;"><p style="color:var(--text-muted);">正在加载线程记录...</p></div>';
       return;
     }
@@ -3731,10 +3745,19 @@ function scheduleSilentThreadReload(threadId, delayMs = 900, opts = {}) {
     state.currentThreadDirtyWhileHidden = true;
     return;
   }
+  // Never interrupt an active initial thread fetch with a background silent reload
+  if (state.openThreadAbort && state.openThreadInFlightId === threadId && !state.currentThread) {
+    state.openThreadPendingSilentReload = true;
+    return;
+  }
   clearTimeout(state.silentReloadThreadTimer);
   state.silentReloadThreadTimer = setTimeout(() => {
     state.silentReloadThreadTimer = 0;
     if (state.authenticated && state.currentThreadId === threadId && document.visibilityState === 'visible') {
+      if (state.openThreadAbort && state.openThreadInFlightId === threadId && !state.currentThread) {
+        state.openThreadPendingSilentReload = true;
+        return;
+      }
       openThread(threadId, { silent: true, ...opts }).catch(() => {});
     }
   }, delayMs);
@@ -3971,18 +3994,42 @@ function mergeTurnsPreservingHistory(prevTurns, incomingTurns) {
 
 async function openThread(threadId, opts = {}) {
   if (!threadId) return;
-  const seq = ++state.openThreadSeq;
   const prevThreadId = state.currentThreadId;
   const prevThread = state.currentThread;
   const prevPagination = state.currentThreadPagination;
   const prevExtendedHistory = state.currentThreadHasExtendedHistory;
   const switching = prevThreadId !== threadId;
+  // Guard: never let a background silent reload abort an in-flight initial load of the same thread
+  if (
+    opts.silent
+    && !opts.force
+    && !switching
+    && !prevThread
+    && state.openThreadAbort
+    && state.openThreadInFlightId === threadId
+  ) {
+    state.openThreadPendingSilentReload = true;
+    return;
+  }
+  const seq = ++state.openThreadSeq;
   if (state.openThreadAbort) {
     try { state.openThreadAbort.abort(); } catch {}
     state.openThreadAbort = null;
   }
   const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  if (abortCtrl) state.openThreadAbort = abortCtrl;
+  let timedOut = false;
+  let timeoutId = 0;
+  if (abortCtrl) {
+    state.openThreadAbort = abortCtrl;
+    state.openThreadInFlightId = threadId;
+    const timeoutMs = Math.max(8_000, Number(opts.timeoutMs) || 30_000);
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      try { abortCtrl.abort(); } catch {}
+    }, timeoutMs);
+  }
+  state.openThreadPendingSilentReload = false;
+  state.currentThreadLoadError = null;
   if (switching) {
     clearTimeout(state.silentReloadThreadTimer);
     state.silentReloadThreadTimer = 0;
@@ -4024,10 +4071,10 @@ async function openThread(threadId, opts = {}) {
   if (isSidebarOverlayMode() && !opts.silent) closeMobileSidebar();
   renderSidebar();
   renderDraftBanner();
-  if (switching) {
+  if (switching || !state.currentThread) {
     renderTopbar();
     renderChatCanvas(false, { skipSearchHighlight: true });
-    if (state.rightOpen && state.rightTab === 'btw') renderRightPane();
+    if (switching && state.rightOpen && state.rightTab === 'btw') renderRightPane();
   }
   try {
     const queryStr = opts.allTurns
@@ -4038,6 +4085,10 @@ async function openThread(threadId, opts = {}) {
     });
     if (seq !== state.openThreadSeq || state.currentThreadId !== threadId) return;
     const incomingThread = res.thread || null;
+    if (!incomingThread) {
+      throw new Error('服务端未返回线程详情');
+    }
+    state.currentThreadLoadError = null;
     const incomingPagination = normalizePaginationMeta(res);
 
     // If silently refreshing the SAME thread where user already loaded older pages, preserve earlier turns & cursor
@@ -4126,25 +4177,39 @@ async function openThread(threadId, opts = {}) {
       } else renderRightPane();
     }
   } catch (err) {
-    if (err?.name === 'AbortError') return;
-    if (seq === state.openThreadSeq && switching) {
-      state.currentThreadId = prevThreadId;
-      state.currentThread = prevThread;
-      state.currentThreadPagination = prevPagination;
-      state.currentThreadHasExtendedHistory = prevExtendedHistory;
-      restoreCurrentDraft(prevThreadId);
-      renderSidebar();
-      renderTopbar();
-      renderApprovalBanner();
-      renderPlanBanner();
-      renderComposerControls();
-      renderChatCanvas(false);
-      if (prevThreadId) loadBtwEntries();
+    if (err?.name === 'AbortError' && !timedOut) return;
+    const errMsg = timedOut ? '加载线程超时（超过 30 秒），请点击重试' : (err?.message || '加载失败');
+    if (seq === state.openThreadSeq) {
+      if (switching && prevThread) {
+        state.currentThreadId = prevThreadId;
+        state.currentThread = prevThread;
+        state.currentThreadPagination = prevPagination;
+        state.currentThreadHasExtendedHistory = prevExtendedHistory;
+        state.currentThreadLoadError = null;
+        restoreCurrentDraft(prevThreadId);
+        renderSidebar();
+        renderTopbar();
+        renderApprovalBanner();
+        renderPlanBanner();
+        renderComposerControls();
+        renderChatCanvas(false);
+        if (prevThreadId) loadBtwEntries();
+      } else if (!state.currentThread) {
+        state.currentThreadLoadError = { threadId, message: errMsg };
+        renderTopbar();
+        renderChatCanvas(false);
+      }
     }
-    if (!opts.silent) showToast(`加载线程失败：${err.message}`, true);
+    if (!opts.silent || timedOut || !state.currentThread) showToast(`加载线程失败：${errMsg}`, true);
   } finally {
+    if (timeoutId) clearTimeout(timeoutId);
     if (abortCtrl && state.openThreadAbort === abortCtrl) {
       state.openThreadAbort = null;
+      state.openThreadInFlightId = null;
+      if (state.openThreadPendingSilentReload && state.currentThread?.id === threadId) {
+        state.openThreadPendingSilentReload = false;
+        scheduleSilentThreadReload(threadId, 800);
+      }
     }
   }
 }
@@ -6960,10 +7025,16 @@ function bindEvents() {
   // Sidebar & Topbar buttons
   $('brandUpdateBtn')?.addEventListener('click', () => handleBrandUpdateClick());
   $('brandVersionPill')?.addEventListener('click', () => openChangelogModal());
-  $('peerSwitchBtn')?.addEventListener('click', () => {
+  $('peerSwitcherBar')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-peer-id]');
+    if (!btn || btn.classList.contains('is-self')) return;
+    const pid = btn.dataset.peerId;
+    const list = Array.isArray(state.peersStatus?.peers) ? state.peersStatus.peers : [];
+    const target = list.find((p) => p.id === pid) || (pid === 'antigravity' ? state.peerStatus?.peer : null);
+    if (!target) return;
     sfx.tap();
     const cwd = state.currentThread?.cwd || state.draftCwd || state.workspaces.defaultCwd || '';
-    const url = buildPeerUrl({ cwd });
+    const url = buildPeerUrl({ cwd, targetPeer: target });
     const win = window.open(url, '_blank', 'noopener');
     if (!win) window.location.href = url;
   });
@@ -7488,6 +7559,10 @@ function bindEvents() {
     }
     if (action === 'load-earlier-turns') {
       await loadEarlierTurns();
+      return;
+    }
+    if (action === 'retry-open-thread') {
+      if (state.currentThreadId) await openThread(state.currentThreadId, { force: true });
       return;
     }
     if (action === 'search-load-all-turns') {
@@ -8198,9 +8273,9 @@ function initUpdateGuard() {
   }
 }
 
-// --- Dual-Engine Peer Status, Switch Pill & Handoff ---
-function buildPeerUrl({ cwd = '', handoffId = '', convId = '', fromUrl = '' } = {}) {
-  const peer = state.peerStatus?.peer || {};
+// --- Multi-Engine Peer Status, Switch Bar & Handoff ---
+function buildPeerUrl({ cwd = '', handoffId = '', convId = '', fromUrl = '', targetPeer = null } = {}) {
+  const peer = targetPeer || state.peerStatus?.peer || {};
   const peerPath = peer.path || '/antigravity/';
   const peerPort = Number(peer.localPort) || 8787;
   let baseUrl = '';
@@ -8232,55 +8307,86 @@ function buildPeerUrl({ cwd = '', handoffId = '', convId = '', fromUrl = '' } = 
 }
 
 function renderPeerSwitchPill() {
-  const btn = $('peerSwitchBtn');
-  const labelEl = $('peerSwitchLabel');
-  const badgeEl = $('peerActivityBadge');
-  if (!btn || !labelEl || !badgeEl) return;
+  const bar = $('peerSwitcherBar');
+  if (!bar) return;
 
-  const ps = state.peerStatus;
-  if (!ps || (!ps.configured && !ps.online)) {
-    btn.classList.add('hidden');
+  const list = Array.isArray(state.peersStatus?.peers) ? state.peersStatus.peers : [];
+  const agyPeer = list.find((p) => p.id === 'antigravity') || (state.peerStatus?.peer ? {
+    ...state.peerStatus.peer,
+    id: 'antigravity',
+    online: Boolean(state.peerStatus.online),
+    configured: Boolean(state.peerStatus.configured),
+  } : null);
+  const zcodePeer = list.find((p) => p.id === 'zcode') || null;
+  const extraPeers = list.filter((p) => p.id !== 'antigravity' && p.id !== 'zcode' && (p.online || p.configured));
+  const items = [
+    ...(agyPeer ? [{ ...agyPeer, shortLabel: 'AGY' }] : []),
+    { id: 'codex', shortLabel: 'Codex', name: 'Codex', isSelf: true, online: true },
+    ...(zcodePeer ? [{ ...zcodePeer, shortLabel: 'ZCode' }] : []),
+    ...extraPeers.map((p) => ({ ...p, shortLabel: p.name || p.id })),
+  ];
+  const hasVisibleOther = items.some((p) => !p.isSelf && (p.online || p.configured));
+  if (!hasVisibleOther) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
     return;
   }
 
-  const online = Boolean(ps.online);
-  const peer = ps.peer || {};
-  const name = peer.name || 'Antigravity';
-  const activeCount = Number(peer.activeCount || 0);
-  const pendingCount = Number(peer.pendingCount || 0);
-  const dot = btn.querySelector('.peer-dot');
-
-  btn.classList.remove('hidden');
-  btn.classList.toggle('is-online', online);
-  btn.classList.toggle('is-offline', !online);
-  if (dot) {
-    dot.classList.toggle('online', online);
-    dot.classList.toggle('offline', !online);
-  }
-  labelEl.textContent = online ? name : `${name} (离线)`;
-
-  badgeEl.classList.remove('is-warn', 'is-live');
-  if (online && pendingCount > 0) {
-    badgeEl.textContent = `待确认 ${pendingCount}`;
-    badgeEl.classList.add('is-warn');
-    badgeEl.classList.remove('hidden');
-  } else if (online && activeCount > 0) {
-    badgeEl.textContent = `运行 ${activeCount}`;
-    badgeEl.classList.add('is-live');
-    badgeEl.classList.remove('hidden');
-  } else {
-    badgeEl.textContent = '';
-    badgeEl.classList.add('hidden');
-  }
-
-  const verTag = peer.version ? ` v${normalizeSemver(peer.version)}` : '';
-  btn.title = online
-    ? `切换到 ${name}${verTag} 工作台`
-    : `${name} 当前离线，点击尝试打开`;
+  bar.classList.remove('hidden');
+  bar.innerHTML = `
+    <div class="peer-pills-grid">
+      ${items.map((p) => {
+        const isSelf = Boolean(p.isSelf);
+        const online = Boolean(p.online);
+        const activeCount = Number(p.activeCount || 0);
+        const pendingCount = Number(p.pendingCount || 0);
+        const cls = ['peer-pill'];
+        if (isSelf) cls.push('is-self');
+        else if (online) cls.push('is-online');
+        else cls.push('is-offline');
+        if (!isSelf && online && pendingCount > 0) cls.push('is-pending');
+        const badge = (!isSelf && online && pendingCount > 0)
+          ? `<span class="peer-pill-badge is-pending">${pendingCount}</span>`
+          : (!isSelf && online && activeCount > 0)
+            ? `<span class="peer-pill-badge">${activeCount}</span>`
+            : '';
+        const verTag = p.version ? ` v${normalizeSemver(p.version)}` : '';
+        const title = isSelf
+          ? '当前工作台：Codex AW'
+          : online
+            ? `切换到 ${p.name || p.shortLabel}${verTag} 工作台`
+            : `${p.name || p.shortLabel} 当前离线，点击尝试打开`;
+        return `
+          <button type="button" class="${cls.join(' ')}" data-peer-id="${escapeHtml(p.id)}" ${isSelf ? 'aria-current="page"' : ''} title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">
+            <span class="peer-pill-dot" aria-hidden="true"></span>
+            <span class="peer-pill-name">${escapeHtml(p.shortLabel)}</span>
+            ${badge}
+          </button>
+        `;
+      }).join('')}
+    </div>
+  `;
 }
 
 async function loadPeerStatus() {
   if (!state.authenticated) return;
+  try {
+    const res = await api('api/peers/status');
+    if (res && res.ok && Array.isArray(res.peers)) {
+      state.peersStatus = res;
+      const primary = res.peers.find((p) => p.id === 'antigravity') || res.peers[0] || null;
+      if (primary) {
+        state.peerStatus = {
+          ok: true,
+          configured: Boolean(primary.configured),
+          online: Boolean(primary.online),
+          peer: primary,
+        };
+      }
+      renderPeerSwitchPill();
+      return;
+    }
+  } catch {}
   try {
     const res = await api('api/peer/status');
     state.peerStatus = res || null;

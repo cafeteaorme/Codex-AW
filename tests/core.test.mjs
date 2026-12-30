@@ -1522,3 +1522,78 @@ test('codex-bridge.mjs: UnixWebSocketClient & daemon mode over real Unix Domain 
     }
   }
 });
+
+// ============================================================
+// 18. sanitizeItemForClient & slimTurnsForClient — Base64 stripping & byte budget
+// ============================================================
+test('server/index.mjs: strips 64KB JPEG/PNG Base64 from commandExecution and enforces page byte budget', () => {
+  const fakeJpegB64 = '/9j/4AAQSkZJRgABAQAAAQABAAD/' + 'AbCdEfGh0123456789+/'.repeat(3275); // ~65.5KB
+  const fakePngB64 = 'iVBORw0KGgoAAAANSUhEUgAA' + 'XyZaBc0987654321+/'.repeat(1000);
+  const fakeDataUri = `preview: data:image/png;base64,${'AaBbCc123456+/'.repeat(400)} done`;
+
+  const sanitizedJpeg = serverMod.sanitizeItemForClient({
+    type: 'commandExecution',
+    id: 'exec-jpeg',
+    command: 'python dump_frame.py',
+    aggregatedOutput: fakeJpegB64,
+  });
+  assert.equal(sanitizedJpeg._omittedLargeBase64, true);
+  assert.ok(sanitizedJpeg.aggregatedOutput.includes('已省略 Base64 图像数据'));
+  assert.ok(sanitizedJpeg.aggregatedOutput.length < 200);
+
+  const sanitizedPng = serverMod.sanitizeItemForClient({
+    type: 'commandExecution',
+    id: 'exec-png',
+    command: 'python dump_png.py',
+    aggregatedOutput: `before\n${fakePngB64}\nafter`,
+  });
+  assert.equal(sanitizedPng._omittedLargeBase64, true);
+  assert.ok(sanitizedPng.aggregatedOutput.includes('before'));
+  assert.ok(sanitizedPng.aggregatedOutput.includes('after'));
+  assert.ok(sanitizedPng.aggregatedOutput.length < 300);
+
+  const sanitizedDataUri = serverMod.sanitizeItemForClient({
+    type: 'commandExecution',
+    id: 'exec-uri',
+    command: 'echo uri',
+    aggregatedOutput: fakeDataUri,
+  });
+  assert.equal(sanitizedDataUri._omittedLargeBase64, true);
+  assert.ok(sanitizedDataUri.aggregatedOutput.includes('已省略内联图像 Base64 数据'));
+
+  // Long plain text output is head+tail truncated at 12,000 chars while preserving start & end
+  const longText = 'HEAD_MARKER_' + 'line of build log 12345\n'.repeat(2000) + '_TAIL_MARKER';
+  const sanitizedText = serverMod.sanitizeItemForClient({
+    type: 'commandExecution',
+    id: 'exec-text',
+    command: 'npm test',
+    aggregatedOutput: longText,
+  });
+  assert.equal(sanitizedText._outputTruncated, true);
+  assert.ok(sanitizedText.aggregatedOutput.startsWith('HEAD_MARKER_'));
+  assert.ok(sanitizedText.aggregatedOutput.endsWith('_TAIL_MARKER'));
+  assert.ok(sanitizedText.aggregatedOutput.length < 13_000);
+
+  // Page byte budget compacts older turns while keeping the most recent turns high-fidelity
+  const manyTurns = [];
+  for (let i = 0; i < 16; i += 1) {
+    const items = [];
+    for (let j = 0; j < 10; j += 1) {
+      items.push({
+        type: 'commandExecution',
+        id: `t${i}-c${j}`,
+        command: `step ${i}-${j}`,
+        aggregatedOutput: `TURN_${i}_START ` + 'regular text log line '.repeat(450) + ` TURN_${i}_END`,
+      });
+    }
+    manyTurns.push({ id: `turn-${i}`, items });
+  }
+  const slimmed = serverMod.slimTurnsForClient(manyTurns, { maxTotalBytes: 400_000 });
+  const finalBytes = Buffer.byteLength(JSON.stringify(slimmed), 'utf8');
+  assert.ok(finalBytes <= 400_000, `expected <= 400KB, got ${finalBytes}`);
+  assert.equal(slimmed[0].items[0]._budgetCompacted, true, 'older turn must be compacted under budget');
+  assert.ok(
+    slimmed[slimmed.length - 1].items[0].aggregatedOutput.length > slimmed[0].items[0].aggregatedOutput.length,
+    'recent turn must keep higher fidelity than older turns',
+  );
+});

@@ -14,6 +14,7 @@ import {
   getConfig,
   saveConfig,
   getPublicConfig,
+  normalizePeerWorkbenches,
   registerSharedSyncAdapter,
   syncConfigFromShared,
   setPin,
@@ -487,15 +488,82 @@ function flattenTurnsToItems(turns = [], liveState = null) {
   return items;
 }
 
-const MAX_CLIENT_CMD_OUTPUT_CHARS = 80_000;
-const MAX_CLIENT_DIFF_CHARS = 120_000;
-const MAX_CLIENT_TOOL_RESULT_CHARS = 48_000;
+const MAX_CLIENT_CMD_OUTPUT_CHARS = 12_000;
+const CLIENT_CMD_HEAD_CHARS = 4_000;
+const CLIENT_CMD_TAIL_CHARS = 8_000;
+const MAX_CLIENT_CMD_TEXT_CHARS = 16_000;
+const MAX_CLIENT_DIFF_CHARS = 80_000;
+const MAX_CLIENT_TOOL_RESULT_CHARS = 32_000;
 const MAX_CLIENT_INLINE_IMAGE_CHARS = 256 * 1024;
 const MAX_CLIENT_RAW_B64_CHARS = 32 * 1024;
+const MAX_CLIENT_CMD_BASE64_CHARS = 4_096;
+const MAX_CLIENT_TURNS_TOTAL_BYTES = 1_500_000;
+
+const INLINE_DATA_IMAGE_B64_RE = /data:image\/[a-z0-9.+-]+;base64,(?:[A-Za-z0-9+/=]{1024,}|(?:[A-Za-z0-9+/]{60,}=*\r?\n){16,}[A-Za-z0-9+/=]*)/gi;
+const KNOWN_IMAGE_B64_RUN_RE = /(?:\/9j\/|iVBORw0KGgo|R0lGOD[lh]|UklGR)(?:[A-Za-z0-9+/=]{1024,}|(?:[A-Za-z0-9+/]{60,}=*\r?\n){16,}[A-Za-z0-9+/=]*)/g;
+const GENERIC_LONG_B64_RUN_RE = /[A-Za-z0-9+/]{4096,}={0,2}/g;
+
+function looksLikeHighEntropyBase64(token) {
+  if (!token || token.length < MAX_CLIENT_CMD_BASE64_CHARS) return false;
+  const sample = token.slice(0, 1024);
+  let hasUpper = false;
+  let hasLower = false;
+  let hasDigit = false;
+  for (let i = 0; i < sample.length; i += 1) {
+    const code = sample.charCodeAt(i);
+    if (code >= 65 && code <= 90) hasUpper = true;
+    else if (code >= 97 && code <= 122) hasLower = true;
+    else if (code >= 48 && code <= 57) hasDigit = true;
+    if (hasUpper && hasLower && hasDigit) return true;
+  }
+  return false;
+}
+
+export function stripBase64FromCommandText(text) {
+  if (typeof text !== 'string' || text.length < 1024) {
+    return { text, stripped: false, strippedBytes: 0 };
+  }
+  let strippedBytes = 0;
+  let out = text.replace(INLINE_DATA_IMAGE_B64_RE, (match) => {
+    strippedBytes += match.length;
+    return `[已省略内联图像 Base64 数据，约 ${Math.max(1, Math.round(match.length / 1024))} KB]`;
+  });
+  out = out.replace(KNOWN_IMAGE_B64_RUN_RE, (match) => {
+    strippedBytes += match.length;
+    return `[已省略 Base64 图像数据，约 ${Math.max(1, Math.round(match.length / 1024))} KB]`;
+  });
+  if (out.length >= MAX_CLIENT_CMD_BASE64_CHARS) {
+    out = out.replace(GENERIC_LONG_B64_RUN_RE, (match) => {
+      if (!looksLikeHighEntropyBase64(match)) return match;
+      strippedBytes += match.length;
+      return `[已省略 Base64 二进制数据，约 ${Math.max(1, Math.round(match.length / 1024))} KB]`;
+    });
+  }
+  return { text: out, stripped: strippedBytes > 0, strippedBytes };
+}
+
+function truncateMiddleKeepHeadTail(text, maxChars, headChars, tailChars, label = '输出') {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const safeHead = Math.max(0, Math.min(headChars, maxChars));
+  const safeTail = Math.max(0, Math.min(tailChars, maxChars - safeHead));
+  const omitted = text.length - safeHead - safeTail;
+  const head = safeHead > 0 ? text.slice(0, safeHead) : '';
+  const tail = safeTail > 0 ? text.slice(-safeTail) : '';
+  return `${head}\n... [${label}过长已省略 ${omitted} 字符，原始 ${text.length} 字符] ...\n${tail}`;
+}
 
 function stripLargeBase64Deep(val, depth = 0) {
   if (depth > 5 || val === null || val === undefined) return val;
   if (typeof val === 'string') {
+    if (val.length >= 1024) {
+      const cleanedCmd = stripBase64FromCommandText(val);
+      if (cleanedCmd.stripped) {
+        const resStr = cleanedCmd.text;
+        return resStr.length > MAX_CLIENT_TOOL_RESULT_CHARS
+          ? `${resStr.slice(0, MAX_CLIENT_TOOL_RESULT_CHARS)}\n... [已截断，原始长度 ${val.length} 字符]`
+          : resStr;
+      }
+    }
     if (val.length > MAX_CLIENT_RAW_B64_CHARS) {
       if (val.startsWith('data:image/') || /^[A-Za-z0-9+/=\r\n]{1024,}$/.test(val.slice(0, 2048))) {
         return `[已省略内联图像/二进制数据，约 ${Math.round(val.length / 1024)} KB]`;
@@ -519,7 +587,7 @@ function stripLargeBase64Deep(val, depth = 0) {
   return val;
 }
 
-function sanitizeItemForClient(item) {
+export function sanitizeItemForClient(item) {
   if (!item || typeof item !== 'object') return item;
   const t = item.type || '';
 
@@ -546,11 +614,41 @@ function sanitizeItemForClient(item) {
   if (t === 'commandExecution' || t === 'command') {
     let changed = false;
     let next = item;
-    for (const key of ['aggregatedOutput', 'commandOutput', 'output']) {
-      if (typeof item[key] === 'string' && item[key].length > MAX_CLIENT_CMD_OUTPUT_CHARS) {
+    if (typeof item.command === 'string' && item.command.length >= 1024) {
+      const cleanedCmd = stripBase64FromCommandText(item.command);
+      let cmdStr = cleanedCmd.text;
+      if (cmdStr.length > MAX_CLIENT_CMD_TEXT_CHARS) {
+        cmdStr = truncateMiddleKeepHeadTail(cmdStr, MAX_CLIENT_CMD_TEXT_CHARS, 6_000, 4_000, '命令文本');
+      }
+      if (cmdStr !== item.command) {
         if (!changed) { next = { ...item }; changed = true; }
-        next[key] = `[... 前略 ${item[key].length - MAX_CLIENT_CMD_OUTPUT_CHARS} 字符 ...]\n` + item[key].slice(-MAX_CLIENT_CMD_OUTPUT_CHARS);
-        next._outputTruncated = true;
+        next.command = cmdStr;
+        if (cleanedCmd.stripped) next._omittedLargeBase64 = true;
+      }
+    }
+    for (const key of ['aggregatedOutput', 'commandOutput', 'output']) {
+      if (typeof item[key] !== 'string' || item[key].length === 0) continue;
+      const cleaned = stripBase64FromCommandText(item[key]);
+      let outStr = cleaned.text;
+      let truncated = false;
+      if (outStr.length > MAX_CLIENT_CMD_OUTPUT_CHARS) {
+        outStr = truncateMiddleKeepHeadTail(
+          outStr,
+          MAX_CLIENT_CMD_OUTPUT_CHARS,
+          CLIENT_CMD_HEAD_CHARS,
+          CLIENT_CMD_TAIL_CHARS,
+          '命令输出',
+        );
+        truncated = true;
+      }
+      if (outStr !== item[key]) {
+        if (!changed) { next = { ...item }; changed = true; }
+        next[key] = outStr;
+        if (cleaned.stripped) {
+          next._omittedLargeBase64 = true;
+          next._originalBytes = Math.max(Number(next._originalBytes || 0), cleaned.strippedBytes);
+        }
+        if (truncated) next._outputTruncated = true;
       }
     }
     return next;
@@ -607,15 +705,135 @@ function sanitizeItemForClient(item) {
   return item;
 }
 
-function slimTurnsForClient(turns = []) {
+function compactItemUnderBudget(item, { cmdLimit, diffLimit, toolLimit }) {
+  if (!item || typeof item !== 'object') return item;
+  const t = item.type || '';
+
+  if (t === 'commandExecution' || t === 'command') {
+    let changed = false;
+    let next = item;
+    for (const key of ['aggregatedOutput', 'commandOutput', 'output']) {
+      if (typeof item[key] === 'string' && item[key].length > cmdLimit) {
+        if (!changed) { next = { ...item }; changed = true; }
+        const head = Math.floor(cmdLimit * 0.35);
+        const tail = Math.max(0, cmdLimit - head);
+        next[key] = truncateMiddleKeepHeadTail(item[key], cmdLimit, head, tail, '历史命令输出');
+        next._outputTruncated = true;
+        next._budgetCompacted = true;
+      }
+    }
+    if (typeof item.command === 'string' && item.command.length > Math.max(2000, cmdLimit)) {
+      if (!changed) { next = { ...item }; changed = true; }
+      next.command = truncateMiddleKeepHeadTail(item.command, Math.max(2000, cmdLimit), 1000, 1000, '历史命令');
+      next._budgetCompacted = true;
+    }
+    return next;
+  }
+
+  if (t === 'fileChange' && Array.isArray(item.changes)) {
+    let changed = false;
+    const nextChanges = item.changes.map((ch) => {
+      if (ch && typeof ch.diff === 'string' && ch.diff.length > diffLimit) {
+        changed = true;
+        return {
+          ...ch,
+          diff: `${ch.diff.slice(0, diffLimit)}\n... [历史 Diff 已按响应预算压缩，原始 ${ch.diff.length} 字符]`,
+          _diffTruncated: true,
+          _budgetCompacted: true,
+        };
+      }
+      return ch;
+    });
+    return changed ? { ...item, changes: nextChanges } : item;
+  }
+
+  if (t === 'mcpToolCall' || t === 'dynamicToolCall' || t === 'webSearch') {
+    if (item.result !== undefined) {
+      const serialized = typeof item.result === 'string' ? item.result : (() => {
+        try { return JSON.stringify(item.result); } catch { return ''; }
+      })();
+      if (serialized.length > toolLimit) {
+        return {
+          ...item,
+          result: `${serialized.slice(0, toolLimit)}\n... [历史工具结果已按响应预算压缩，原始 ${serialized.length} 字符]`,
+          _resultTruncated: true,
+          _budgetCompacted: true,
+        };
+      }
+    }
+  }
+
+  return item;
+}
+
+export function slimTurnsForClient(turns = [], { maxTotalBytes = MAX_CLIENT_TURNS_TOTAL_BYTES } = {}) {
   if (!Array.isArray(turns)) return [];
-  return turns.map((turn) => {
+  const sanitized = turns.map((turn) => {
     if (!turn || typeof turn !== 'object' || !Array.isArray(turn.items)) return turn;
     return {
       ...turn,
       items: turn.items.map(sanitizeItemForClient),
     };
   });
+
+  const budget = Number(maxTotalBytes);
+  if (!Number.isFinite(budget) || budget <= 0) return sanitized;
+
+  const measureTurn = (turn) => {
+    try {
+      return Buffer.byteLength(JSON.stringify(turn), 'utf8');
+    } catch {
+      return 0;
+    }
+  };
+
+  const sizes = sanitized.map(measureTurn);
+  let totalBytes = sizes.reduce((acc, n) => acc + n, 0);
+  if (totalBytes <= budget) return sanitized;
+
+  const result = [...sanitized];
+  const preserveRecentCount = Math.min(3, Math.max(1, result.length > 3 ? 3 : 0));
+
+  // Pass 1: compact older turns first while keeping recent turns high-fidelity
+  const olderLimitIdx = Math.max(0, result.length - preserveRecentCount);
+  for (let i = 0; i < olderLimitIdx && totalBytes > budget; i += 1) {
+    const turn = result[i];
+    if (!turn || !Array.isArray(turn.items)) continue;
+    const compacted = {
+      ...turn,
+      items: turn.items.map((it) => compactItemUnderBudget(it, {
+        cmdLimit: 1_500,
+        diffLimit: 8_000,
+        toolLimit: 3_000,
+      })),
+    };
+    const nextSize = measureTurn(compacted);
+    totalBytes += (nextSize - sizes[i]);
+    sizes[i] = nextSize;
+    result[i] = compacted;
+  }
+
+  // Pass 2: if still over budget, compact remaining turns (including recent turns) tighter
+  if (totalBytes > budget) {
+    for (let i = 0; i < result.length && totalBytes > budget; i += 1) {
+      const turn = result[i];
+      if (!turn || !Array.isArray(turn.items)) continue;
+      const compacted = {
+        ...turn,
+        items: turn.items.map((it) => compactItemUnderBudget(it, {
+          cmdLimit: 600,
+          diffLimit: 3_000,
+          toolLimit: 1_500,
+        })),
+      };
+      const nextSize = measureTurn(compacted);
+      totalBytes += (nextSize - sizes[i]);
+      sizes[i] = nextSize;
+      result[i] = compacted;
+    }
+  }
+
+  return result;
 }
 
 async function hydrateTurnItemsIfNeeded(bridge, threadId, turn) {
@@ -1477,11 +1695,20 @@ const sqliteWatcher = createCodexSqliteWatcher((changedThreadIds) => {
 
 const PEER_STATUS_CACHE_TTL_MS = 10_000;
 const PEER_DEFAULT_URL = 'http://127.0.0.1:8787';
+const SELF_ENGINE_ID = 'codex';
+const SELF_SERVICE_NAME = 'codex-lan';
+const AW_PEER_CATALOG = [
+  { id: 'antigravity', name: 'Antigravity', path: '/antigravity/', localPort: 8787, expectedService: 'antigravity-lan' },
+  { id: 'codex', name: 'Codex', path: '/codex/', localPort: 8788, expectedService: 'codex-lan' },
+  { id: 'zcode', name: 'ZCode', path: '/zcode/', localPort: 8789, expectedService: 'zcode-lan' },
+];
+const KNOWN_AW_SERVICES = new Set(AW_PEER_CATALOG.map((p) => p.expectedService));
 const HANDOFF_ID_RE = /^[a-zA-Z0-9_-]{4,96}$/;
 const HANDOFF_TTL_MS = 24 * 60 * 60 * 1000;
 const LOCAL_HANDOFFS_DIR = path.join(CONFIG_DIR, 'handoffs');
 
 let peerStatusCache = { key: '', fetchedAt: 0, payload: null };
+let peersStatusCache = { key: '', fetchedAt: 0, payload: null };
 
 function parsePortFromUrl(urlStr, fallbackPort = 8787) {
   try {
@@ -1536,7 +1763,7 @@ async function fetchPeerWorkbenchStatus({ fresh = false } = {}) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      if (data && data.ok === true) {
+      if (data && data.ok === true && data.service !== SELF_SERVICE_NAME) {
         online = true;
         version = String(data.version || '');
         activeCount = Number(
@@ -1573,6 +1800,195 @@ async function fetchPeerWorkbenchStatus({ fresh = false } = {}) {
     },
   };
   peerStatusCache = { key: cacheKey, fetchedAt: now, payload };
+  return payload;
+}
+
+function resolveMultiPeerSpecs(cfg) {
+  const byId = new Map();
+  for (const base of AW_PEER_CATALOG) {
+    if (base.id === SELF_ENGINE_ID) continue;
+    byId.set(base.id, {
+      id: base.id,
+      name: base.name,
+      path: base.path,
+      localPort: base.localPort,
+      expectedService: base.expectedService,
+      url: '',
+      configured: false,
+      disabled: false,
+    });
+  }
+
+  // Legacy peerWorkbenchUrl overrides the primary legacy peer ('antigravity')
+  const rawSetting = String(cfg.peerWorkbenchUrl || process.env.CODEX_LAN_PEER_URL || '').trim();
+  const lowered = rawSetting.toLowerCase();
+  const legacySpec = byId.get('antigravity');
+  if (legacySpec) {
+    if (lowered === 'disabled' || lowered === 'off' || lowered === 'none') {
+      legacySpec.disabled = true;
+      legacySpec.configured = false;
+      legacySpec.url = '';
+    } else if (rawSetting) {
+      try {
+        const parsed = new URL(rawSetting);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          legacySpec.url = parsed.toString().replace(/\/+$/, '');
+          legacySpec.configured = true;
+          legacySpec.localPort = parsePortFromUrl(legacySpec.url, legacySpec.localPort);
+          if (parsed.pathname && parsed.pathname !== '/') {
+            legacySpec.path = parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // Optional peerWorkbenches overrides / extends peer list
+  const extraPeers = normalizePeerWorkbenches(cfg.peerWorkbenches);
+  for (const entry of extraPeers) {
+    if (entry.id === SELF_ENGINE_ID) continue;
+    const prev = byId.get(entry.id);
+    if (prev) {
+      if (entry.name) prev.name = entry.name;
+      if (entry.path) prev.path = entry.path;
+      if (entry.localPort > 0) prev.localPort = entry.localPort;
+      if (entry.url === 'disabled') {
+        prev.disabled = true;
+        prev.configured = false;
+        prev.url = '';
+      } else if (entry.url) {
+        prev.disabled = false;
+        prev.configured = true;
+        prev.url = entry.url;
+      }
+    } else {
+      const isDisabled = entry.url === 'disabled';
+      byId.set(entry.id, {
+        id: entry.id,
+        name: entry.name || entry.id,
+        path: entry.path || `/${entry.id}/`,
+        localPort: entry.localPort || 0,
+        expectedService: '',
+        url: isDisabled ? '' : (entry.url || ''),
+        configured: Boolean(!isDisabled && entry.url),
+        disabled: isDisabled,
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+async function probeSinglePeer(spec) {
+  if (spec.disabled) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: false,
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+    };
+  }
+
+  const probeBase = spec.url
+    ? spec.url.replace(/\/+$/, '')
+    : (spec.localPort > 0 ? `http://127.0.0.1:${spec.localPort}` : '');
+
+  if (!probeBase) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: Boolean(spec.configured),
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  }
+
+  try {
+    const res = await fetch(`${probeBase}/api/health`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json().catch(() => null);
+    if (!data || typeof data !== 'object' || data.ok === false) {
+      throw new Error('Unexpected peer health payload');
+    }
+    const svc = String(data.service || '').trim();
+    if (svc === SELF_SERVICE_NAME) {
+      throw new Error('Self-echo peer health rejected');
+    }
+    if (spec.expectedService && svc && svc !== spec.expectedService && svc !== spec.id && KNOWN_AW_SERVICES.has(svc)) {
+      throw new Error(`Mismatched peer service: ${svc}`);
+    }
+    const activeCount = Number(
+      data.activeCount
+      ?? data.activeSessionsCount
+      ?? data.runningSessionsCount
+      ?? data.activeTurnsCount
+      ?? 0,
+    ) || 0;
+    const pendingCount = Number(
+      data.pendingCount
+      ?? data.pendingPermissionsCount
+      ?? data.pendingApprovalsCount
+      ?? 0,
+    ) || 0;
+    const version = String(data.version || '').trim();
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: true,
+      online: true,
+      version,
+      activeCount,
+      pendingCount,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  } catch {
+    return {
+      id: spec.id,
+      name: spec.name,
+      path: spec.path,
+      localPort: spec.localPort,
+      configured: Boolean(spec.configured),
+      online: false,
+      version: '',
+      activeCount: 0,
+      pendingCount: 0,
+      ...(spec.url ? { url: spec.url } : {}),
+    };
+  }
+}
+
+async function fetchPeersWorkbenchStatus({ fresh = false } = {}) {
+  const cfg = getConfig();
+  const specs = resolveMultiPeerSpecs(cfg);
+  const cacheKey = specs.map((s) => `${s.id}|${s.url}|${s.path}|${s.localPort}|${s.disabled ? 1 : 0}`).join(';');
+  const now = Date.now();
+  if (!fresh && peersStatusCache.payload && peersStatusCache.key === cacheKey && now - peersStatusCache.fetchedAt < PEER_STATUS_CACHE_TTL_MS) {
+    return peersStatusCache.payload;
+  }
+
+  const peers = await Promise.all(specs.map((spec) => probeSinglePeer(spec)));
+  const payload = {
+    ok: true,
+    self: SELF_ENGINE_ID,
+    peers,
+  };
+  peersStatusCache = { key: cacheKey, fetchedAt: now, payload };
   return payload;
 }
 
@@ -2666,7 +3082,7 @@ async function handleApi(req, res, urlObj) {
     });
   }
 
-  if (p === '/api/config' && (method === 'PATCH' || method === 'POST')) {
+  if ((p === '/api/config' || p === '/api/settings') && (method === 'PATCH' || method === 'POST')) {
     const body = await readJsonBody(req, 65536);
     const patch = {};
     if (typeof body.defaultCwd === 'string' && body.defaultCwd.trim()) patch.defaultCwd = body.defaultCwd.trim();
@@ -2681,6 +3097,7 @@ async function handleApi(req, res, urlObj) {
     if (typeof body.useSharedDaemon === 'boolean') patch.useSharedDaemon = body.useSharedDaemon;
     if (typeof body.autoStartDaemon === 'boolean') patch.autoStartDaemon = body.autoStartDaemon;
     if (typeof body.peerWorkbenchUrl === 'string') patch.peerWorkbenchUrl = body.peerWorkbenchUrl.trim();
+    if (Array.isArray(body.peerWorkbenches)) patch.peerWorkbenches = normalizePeerWorkbenches(body.peerWorkbenches);
     if (typeof body.publicBaseUrl === 'string') patch.publicBaseUrl = body.publicBaseUrl.trim();
     if (Array.isArray(body.pinnedWorkspaces)) {
       const cleanedPinned = [];
@@ -2744,7 +3161,10 @@ async function handleApi(req, res, urlObj) {
     const prevUseDaemon = prevCfg.useSharedDaemon;
     const prevAutoStartDaemon = Boolean(prevCfg.autoStartDaemon);
     saveConfig(patch);
-    if ('peerWorkbenchUrl' in patch) peerStatusCache.fetchedAt = 0;
+    if ('peerWorkbenchUrl' in patch || 'peerWorkbenches' in patch) {
+      peerStatusCache.fetchedAt = 0;
+      peersStatusCache.fetchedAt = 0;
+    }
     const pub = getPublicConfig();
 
     const daemonModeChanged = typeof patch.useSharedDaemon === 'boolean' && patch.useSharedDaemon !== prevUseDaemon;
@@ -2778,11 +3198,17 @@ async function handleApi(req, res, urlObj) {
     return sendJson(res, 200, resBark);
   }
 
-  // --- Dual-Engine Peer Status & Handoff Box ---
+  // --- Multi-Engine Peer Status & Handoff Box ---
 
   if (p === '/api/peer/status' && method === 'GET') {
     const fresh = urlObj.searchParams.get('fresh') === '1' || urlObj.searchParams.get('force') === '1';
     const status = await fetchPeerWorkbenchStatus({ fresh });
+    return sendJson(res, 200, status);
+  }
+
+  if (p === '/api/peers/status' && method === 'GET') {
+    const fresh = urlObj.searchParams.get('fresh') === '1' || urlObj.searchParams.get('force') === '1';
+    const status = await fetchPeersWorkbenchStatus({ fresh });
     return sendJson(res, 200, status);
   }
 
@@ -2811,8 +3237,8 @@ async function handleApi(req, res, urlObj) {
     const fromUrl = threadId ? `?thread=${encodeURIComponent(threadId)}` : '';
     const record = {
       id,
-      fromEngine: 'codex',
-      toEngine: String(body.toEngine || 'antigravity').trim() || 'antigravity',
+      fromEngine: String(body.fromEngine || body.sourceEngine || 'codex').trim() || 'codex',
+      toEngine: String(body.toEngine || body.targetEngine || 'antigravity').trim() || 'antigravity',
       fromId: threadId,
       fromKind: 'thread',
       fromUrl,
@@ -2844,6 +3270,8 @@ async function handleApi(req, res, urlObj) {
         normalized.fromUrl = `?thread=${encodeURIComponent(normalized.fromId)}`;
       } else if (normalized.fromEngine === 'antigravity') {
         normalized.fromUrl = `?conv=${encodeURIComponent(normalized.fromId)}`;
+      } else if (normalized.fromEngine === 'zcode') {
+        normalized.fromUrl = `?session=${encodeURIComponent(normalized.fromId)}`;
       }
     }
     return sendJson(res, 200, { ok: true, ...normalized, handoff: normalized });
