@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.7.0] - 2026-12-31
+
+### Unified（AW Unified Shell v1 · 对齐 Antigravity 基准统一壳层）
+- 接入共享 `public/css/aw-unified-shell.css`；全局检索嵌回搜索框右侧、返回键移至左上角、极简顶栏（在线隐藏连接胶囊）、沙盒与审批合二为一单策略弹窗、右侧 4 Tab 统一为 `文件 / 工具 / 任务 / BTW`。
+
 ## [1.6.1] - 2026-12-31
 
 ### Fixed & Added（长线程大 Base64 截断与字节预算 · 防首屏打断 · 三端互跳）

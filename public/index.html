@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
+<html lang="zh-CN" data-engine="codex" data-palette="obsidian" data-theme="dark" data-ui-style="pokespire" data-motion-tier="flagship">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -12,6 +12,7 @@
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icon-192.png" />
   <link rel="stylesheet" href="css/app.css" />
+  <link rel="stylesheet" href="css/aw-unified-shell.css" />
   <link rel="stylesheet" href="css/spire-update-guard.css" />
 </head>
 <body>
@@ -52,10 +53,9 @@
               <span class="brand-title">Codex AW</span>
               <span id="brandNewBadge" class="brand-new-badge hidden" aria-hidden="true">NEW</span>
             </button>
-            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.6.1</button>
+            <button id="brandVersionPill" type="button" class="brand-pill brand-ver-btn" title="点击查看完整更新日志" aria-label="查看更新日志">v1.7.0</button>
           </div>
           <div class="brand-right-actions">
-            <button id="globalSearchBtn" type="button" class="icon-btn sidebar-compact-btn" title="全局全文检索 (Cmd+K)" aria-label="全局检索"></button>
             <button id="newSessionBtn" type="button" class="btn btn-primary btn-xs sidebar-new-btn" title="新建线程"></button>
             <button id="closeSidebarBtn" type="button" class="icon-btn mobile-only" title="收起侧栏" aria-label="收起侧栏"></button>
           </div>
@@ -63,7 +63,8 @@
 
         <div class="search-box">
           <span id="searchIconSlot"></span>
-          <input id="sidebarSearch" type="search" placeholder="筛选线程标题/项目，回车全局检索" autocomplete="off" />
+          <input id="sidebarSearch" type="search" placeholder="搜索标题、项目或历史正文" autocomplete="off" />
+          <button id="globalSearchBtn" type="button" class="search-global-btn" title="全局全文搜索 (Cmd+K)" aria-label="全局全文搜索"></button>
         </div>
 
         <div id="sidebarControls" class="sidebar-controls-row">
@@ -112,15 +113,14 @@
     <main class="main-stage">
       <header class="topbar">
         <button id="openSidebarBtn" type="button" class="icon-btn mobile-only" title="线程列表" aria-label="打开线程列表"></button>
+        <button id="backParentBtn" type="button" class="icon-btn hidden" title="返回父线程" aria-label="返回父线程"></button>
         <div class="topbar-info">
           <div id="stageTitle" class="topbar-title">Codex AW</div>
           <div id="stageSub" class="topbar-sub">正在连接 Codex App Server...</div>
         </div>
         <div class="topbar-controls">
-          <button id="backParentBtn" type="button" class="pill-badge desktop hidden" title="返回父线程" aria-label="返回父线程"></button>
           <button id="activeTasksPill" type="button" class="pill-badge live hidden" title="查看进行中与待处理线程"></button>
-          <button id="gitChangesTopBtn" type="button" class="pill-badge topbar-git-btn hidden" title="查看工作区实时 Git 变更" aria-label="Git 变更"></button>
-          <button id="connModePill" type="button" class="pill-badge conn-mode-pill" title="点击查看 Codex 连接详情或重连">
+          <button id="connModePill" type="button" class="pill-badge conn-mode-pill hidden" title="点击查看 Codex 连接详情或重连">
             <span class="dot"></span>
             <span id="connModeLabel" class="conn-label">连接中</span>
           </button>
@@ -128,7 +128,7 @@
             <button id="sessionMoreBtn" type="button" class="icon-btn" aria-haspopup="menu" aria-expanded="false" title="线程更多操作" aria-label="线程更多操作"></button>
             <div id="sessionMoreMenu" class="session-more-menu hidden" role="menu" aria-label="当前线程操作"></div>
           </div>
-          <button id="toggleRightBtn" type="button" class="icon-btn" title="文件、工具、监视与旁路面板" aria-label="切换右侧面板"></button>
+          <button id="toggleRightBtn" type="button" class="icon-btn" title="文件、工具、任务与旁路面板" aria-label="切换右侧面板"></button>
         </div>
       </header>
 
@@ -200,15 +200,11 @@
               <button id="btwOpenBtn" type="button" class="icon-btn composer-bar-btn btw-trigger-btn" title="打开本线程旁路提问 (BTW)" aria-label="旁路提问"></button>
             </div>
             <span class="composer-quick-sep" aria-hidden="true"></span>
-            <div class="codex-controls-scroll">
+            <div class="composer-controls-unified codex-controls-scroll">
               <button id="modelTierBtn" type="button" class="composer-model-trigger" aria-expanded="false" title="切换模型与推理强度"></button>
-              <button id="sandboxBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换沙盒隔离权限"></button>
-              <button id="approvalPolicyBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换命令与写入审批策略"></button>
+              <button id="sandboxBtn" type="button" class="composer-policy-trigger" aria-expanded="false" title="切换沙盒权限与审批策略"></button>
             </div>
             <span id="ctxUsageBadge" class="composer-ctx-readout hidden"></span>
-          </div>
-          <div id="ctxProgressBar" class="ctx-progress-bar hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="上下文窗口使用率">
-            <div id="ctxProgressFill" class="ctx-progress-fill"></div>
           </div>
 
           <div id="draftBanner" class="draft-banner hidden" role="region" aria-label="新建草稿工作区"></div>
@@ -234,12 +230,12 @@
     <aside id="rightPane" class="right-pane collapsed">
       <div class="right-head">
         <div class="seg-tabs seg-4" data-sliding-tabs="1" style="flex:1;">
-          <button id="rightTabFiles" class="seg-tab active"></button>
-          <button id="rightTabTools" class="seg-tab"></button>
-          <button id="rightTabInspector" class="seg-tab"></button>
-          <button id="rightTabBtw" class="seg-tab"></button>
+          <button id="rightTabFiles" type="button" class="seg-tab active" title="工作区文件与 Git 变更"></button>
+          <button id="rightTabTools" type="button" class="seg-tab" title="工具与产物（Skills / MCP / 模板）"></button>
+          <button id="rightTabInspector" type="button" class="seg-tab" title="任务与状态（监视 / 计划 / 子线程）"></button>
+          <button id="rightTabBtw" type="button" class="seg-tab" title="旁路提问 (BTW)"></button>
         </div>
-        <button id="closeRightBtn" class="icon-btn" title="关闭面板" aria-label="关闭右侧面板"></button>
+        <button id="closeRightBtn" type="button" class="icon-btn" title="关闭面板" aria-label="关闭右侧面板"></button>
       </div>
       <div id="rightBody" class="right-body"></div>
       <div id="rightBtwComposer" class="right-btw-composer hidden">

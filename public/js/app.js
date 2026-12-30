@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Codex AW v1.6.1 — Main Frontend Controller
+   Codex AW v1.7.0 — Main Frontend Controller
    Zero external dependencies · 100% Emoji-free · Modern responsive UI compliant
    ========================================================================== */
 
@@ -39,7 +39,7 @@ import {
   truncateTerminalOutput,
 } from './codex-render.js';
 
-const APP_VERSION = '1.6.1';
+const APP_VERSION = '1.7.0';
 const DEFAULT_TURN_PAGE_LIMIT = 30;
 const LOAD_THREADS_COOLDOWN_MS = 1200;
 
@@ -1010,6 +1010,8 @@ function renderConnModePill() {
       label.textContent = '独立托管';
     }
     if (hasMismatch) pill.classList.add('has-upgrade');
+    // Match Antigravity minimalist topbar: hide connection pill when healthy and up-to-date
+    pill.classList.toggle('hidden', !hasMismatch);
     const tipParts = [
       `模式：${formatConnModeLabel(mode)}`,
       rssStr ? `子进程内存：${rssStr}` : '',
@@ -1040,6 +1042,7 @@ function renderConnModePill() {
       }
     }
   } else if (st.state === 'reconnecting' || st.state === 'connecting') {
+    pill.classList.remove('hidden');
     pill.classList.add('mode-reconnecting');
     label.textContent = st.reconnectAttempts > 0 ? `重连中 (${st.reconnectAttempts})` : '连接中';
     pill.title = '正在连接 Codex App Server，点击查看详情';
@@ -1055,6 +1058,7 @@ function renderConnModePill() {
       alertEl.classList.remove('is-info', 'is-error');
     }
   } else {
+    pill.classList.remove('hidden');
     pill.classList.add('mode-offline');
     label.textContent = '未连接';
     pill.title = '未连接到 Codex App Server，点击重连';
@@ -2143,13 +2147,13 @@ function renderTopbar() {
     return;
   }
 
-  // Back to parent thread button for child sub-threads
+  // Back to parent thread button for child sub-threads (matches Antigravity top-left icon button)
   const parentId = t.parentThreadId || '';
   if (backBtn) {
     if (parentId) {
       backBtn.classList.remove('hidden');
       backBtn.dataset.parentThreadId = parentId;
-      backBtn.innerHTML = `${ico('arrowLeft', 'ico-xs')}<span>返回父线程</span>`;
+      backBtn.innerHTML = ico('arrowLeft', 'ico-md');
       backBtn.title = `返回父线程：${getThreadTitle(parentId)}`;
     } else {
       backBtn.classList.add('hidden');
@@ -2607,12 +2611,13 @@ function renderComposerControls() {
   }
 
   const sb = SANDBOX_OPTIONS.find((s) => s.id === state.selectedSandbox) || SANDBOX_OPTIONS[1];
-  if (sbBtn) {
-    sbBtn.className = `composer-policy-trigger ${sb.cls || ''}`;
-    sbBtn.innerHTML = `${ico(sb.danger ? 'shieldAlert' : 'shield', 'ico-xs')}<span>${escapeHtml(sb.short)}</span>${sb.danger ? '<span class="danger-pill-tag">危险</span>' : ''}`;
-  }
-
   const ap = APPROVAL_OPTIONS.find((a) => a.id === state.selectedApproval) || APPROVAL_OPTIONS[0];
+  if (sbBtn) {
+    const highRisk = Boolean(sb.danger);
+    sbBtn.className = `composer-policy-trigger ${sb.cls || ''}${highRisk ? ' is-danger' : ''}`;
+    sbBtn.title = `沙盒：${sb.title} · 审批：${ap.title}（点击统一切换）`;
+    sbBtn.innerHTML = `${ico(highRisk ? 'shieldAlert' : 'shieldCheck', 'ico-xs')}<span>${escapeHtml(sb.short)} · ${escapeHtml(ap.short)}</span>`;
+  }
   if (apBtn) {
     apBtn.className = `composer-policy-trigger ${ap.cls || ''}`;
     apBtn.innerHTML = `${ico('shieldCheck', 'ico-xs')}<span>${escapeHtml(ap.short)}</span>`;
@@ -2910,7 +2915,7 @@ function openSandboxPopover() {
   if (!open) return;
 
   pop.innerHTML = `
-    <div style="font-size:12px;font-weight:700;color:var(--text-muted);margin-bottom:8px;">沙盒隔离模式 (Sandbox)</div>
+    <div class="aw-policy-group-label">沙盒隔离权限 (Sandbox)</div>
     ${SANDBOX_OPTIONS.map((opt) => {
       const active = opt.id === state.selectedSandbox;
       return `
@@ -2921,6 +2926,20 @@ function openSandboxPopover() {
               <span>${escapeHtml(opt.title)}</span>
               ${opt.danger ? '<span class="danger-pill-tag">高风险</span>' : ''}
             </div>
+            <div class="policy-opt-desc">${escapeHtml(opt.desc)}</div>
+          </div>
+          ${active ? ico('check', 'ico-sm') : ''}
+        </button>
+      `;
+    }).join('')}
+    <div class="aw-policy-divider"></div>
+    <div class="aw-policy-group-label">命令与写入审批策略 (Approval)</div>
+    ${APPROVAL_OPTIONS.map((opt) => {
+      const active = opt.id === state.selectedApproval;
+      return `
+        <button type="button" class="policy-opt-card${active ? ' active' : ''}" data-action="pick-approval" data-approval-id="${opt.id}">
+          <div class="policy-opt-body">
+            <div class="policy-opt-title"><span>${escapeHtml(opt.title)}</span></div>
             <div class="policy-opt-desc">${escapeHtml(opt.desc)}</div>
           </div>
           ${active ? ico('check', 'ico-sm') : ''}
@@ -6992,10 +7011,10 @@ function mountStaticIcons() {
   const dropIco = $('dropOverlayIcon');
   if (dropIco) dropIco.innerHTML = ico('upload', 'ico-xl');
 
-  $('rightTabFiles').innerHTML = `${ico('folder', 'ico-xs')}<span>文件</span>`;
-  $('rightTabTools').innerHTML = `${ico('wrench', 'ico-xs')}<span>工具</span>`;
-  $('rightTabInspector').innerHTML = `${ico('gauge', 'ico-xs')}<span>监视</span>`;
-  $('rightTabBtw').innerHTML = `${ico('chat', 'ico-xs')}<span>旁路</span>`;
+  $('rightTabFiles').innerHTML = `${ico('folder', 'ico-sm')}<span>文件</span>`;
+  $('rightTabTools').innerHTML = `${ico('box', 'ico-sm')}<span>工具</span>`;
+  $('rightTabInspector').innerHTML = `${ico('cpu', 'ico-sm')}<span>任务</span>`;
+  $('rightTabBtw').innerHTML = `${ico('sparkles', 'ico-sm')}<span>BTW</span>`;
   $('closeRightBtn').innerHTML = ico('close', 'ico-sm');
   $('btwPanelSendBtn').innerHTML = ico('arrowUp', 'ico-sm');
   $('modalCloseBtn').innerHTML = ico('close', 'ico-sm');

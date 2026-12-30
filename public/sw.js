@@ -1,7 +1,8 @@
-const CACHE = 'codex-lan-v1.6.1';
+const CACHE = 'codex-lan-v1.7.0';
 const SHELL = [
   './',
   './css/app.css',
+  './css/aw-unified-shell.css',
   './css/spire-update-guard.css',
   './js/icons.js',
   './js/sfx.js',
